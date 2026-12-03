@@ -1,7 +1,7 @@
 #!/bin/bash
 # Full re-processing chain:
-#   1. create_df.py (file-level dfs + merge)
-#   2. create_rw_syst_df.py and create_detvar_df.py, in parallel (detvar skipped with --no_detvar)
+#   1. create_df.py (file-level dfs + merge; skipped with --no_create_df)
+#   2. create_rw_syst_df.py and create_detvar_df.py, in parallel (skipped with --no_rw / --no_detvar)
 #   3. hyperparameter_tuning.py: a new study hp_<YYYY_MM_DD>, starting from the newest earlier
 #      hyperparameter_tuning_outputs/hp_*_best_params.json (~1 day for 100 trials; skipped with --no_hp
 #      or --no_train)
@@ -16,11 +16,14 @@
 # everything in step 5) is reported at the end and the remaining ones still run.
 #
 # Usage (from anywhere; runs for a day or more, so usually in the background):
-#   nohup bash run_full_reprocessing.sh [--no_detvar] [--no_hp] [--no_train] [--no_plots] [training_name] \
+#   nohup bash run_full_reprocessing.sh [--no_create_df] [--no_rw] [--no_detvar] [--no_hp] [--no_train] [--no_plots] [training_name] \
 #       > reprocess_nohup.out 2>&1 &
-# training_name defaults to all_vars_<YYYY_MM_DD>. Close the distribution notebooks in Jupyter first, or
+# --no_create_df / --no_rw / --no_detvar keep the existing outputs of that step (e.g. to restart after a
+# failed detvar step: --no_create_df --no_rw). training_name defaults to all_vars_<YYYY_MM_DD>. Close the distribution notebooks in Jupyter first, or
 # saving them there will overwrite the new outputs.
 
+DO_CREATE_DF=1
+DO_RW=1
 DO_DETVAR=1
 DO_HP=1
 DO_TRAIN=1
@@ -28,6 +31,8 @@ DO_PLOTS=1
 TRAIN_NAME=""
 for arg in "$@"; do
     case "$arg" in
+        --no_create_df) DO_CREATE_DF=0 ;;
+        --no_rw) DO_RW=0 ;;
         --no_detvar) DO_DETVAR=0 ;;
         --no_hp) DO_HP=0 ;;
         --no_train) DO_TRAIN=0; DO_HP=0 ;;
@@ -71,6 +76,12 @@ if [ $DO_TRAIN -eq 1 ]; then
 else
     echo "--no_train: skipping hyperparameter tuning and BDT training"
 fi
+if [ $DO_CREATE_DF -eq 0 ]; then
+    echo "--no_create_df: skipping create_df (the existing dfs are used)"
+fi
+if [ $DO_RW -eq 0 ]; then
+    echo "--no_rw: skipping create_rw_syst_df (the existing rw df is used)"
+fi
 if [ $DO_DETVAR -eq 0 ]; then
     echo "--no_detvar: skipping create_detvar_df (the existing detvar df is left as is)"
 fi
@@ -83,33 +94,38 @@ fi
 
 failed=()
 
-step_start "create_df"
-python -u src/create_df.py -m --create_file_dfs --merge_file_dfs > create_file_dfs_nohup.out 2>&1 \
-    || fail "create_df" create_file_dfs_nohup.out
-step_done "create_df"
+if [ $DO_CREATE_DF -eq 1 ]; then
+    step_start "create_df"
+    python -u src/create_df.py -m --create_file_dfs --merge_file_dfs > create_file_dfs_nohup.out 2>&1 \
+        || fail "create_df" create_file_dfs_nohup.out
+    step_done "create_df"
+fi
 
 # rw needs presel_df_train_vars.parquet from create_df (for the derived coherent-1g rows and
 # their flux donors); detvar needs coh_1g_reweighting_bins.parquet from create_df (to turn
 # the iso1g DetVar rows into NC coherent 1g rows). Their intermediate file names don't overlap.
-if [ $DO_DETVAR -eq 1 ]; then
-    step_name="create_rw_syst_df + create_detvar_df (parallel)"
-else
-    step_name="create_rw_syst_df"
+step_names=()
+[ $DO_RW -eq 1 ] && step_names+=("create_rw_syst_df")
+[ $DO_DETVAR -eq 1 ] && step_names+=("create_detvar_df")
+if [ ${#step_names[@]} -gt 0 ]; then
+    step_name="${step_names[*]}"
+    step_start "$step_name (parallel)"
+    if [ $DO_RW -eq 1 ]; then
+        python -u src/create_rw_syst_df.py -m > weights_nohup.out 2>&1 &
+        rw_pid=$!
+    fi
+    if [ $DO_DETVAR -eq 1 ]; then
+        python -u src/create_detvar_df.py -m > detvar_nohup.out 2>&1 &
+        detvar_pid=$!
+    fi
+    if [ $DO_RW -eq 1 ]; then
+        wait $rw_pid || fail "create_rw_syst_df" weights_nohup.out
+    fi
+    if [ $DO_DETVAR -eq 1 ]; then
+        wait $detvar_pid || fail "create_detvar_df" detvar_nohup.out
+    fi
+    step_done "$step_name (parallel)"
 fi
-step_start "$step_name"
-python -u src/create_rw_syst_df.py -m > weights_nohup.out 2>&1 &
-rw_pid=$!
-if [ $DO_DETVAR -eq 1 ]; then
-    python -u src/create_detvar_df.py -m > detvar_nohup.out 2>&1 &
-    detvar_pid=$!
-fi
-wait $rw_pid; rw_status=$?
-[ $rw_status -eq 0 ] || fail "create_rw_syst_df" weights_nohup.out
-if [ $DO_DETVAR -eq 1 ]; then
-    wait $detvar_pid; detvar_status=$?
-    [ $detvar_status -eq 0 ] || fail "create_detvar_df" detvar_nohup.out
-fi
-step_done "$step_name"
 
 if [ $DO_HP -eq 1 ]; then
     step_start "hyperparameter tuning ($HP_STUDY)"
@@ -155,7 +171,7 @@ if [ $DO_PLOTS -eq 1 ]; then
     step_done "efficiencies notebook"
 
     step_start "plot_many_variables"
-    python -u src/plot_many_variables.py > many_plots_nohup.out 2>&1 || failed+=("plot_many_variables (see many_plots_nohup.out)")
+    python -u src/plot_many_variables.py --clear-prev > many_plots_nohup.out 2>&1 || failed+=("plot_many_variables (see many_plots_nohup.out)")
     step_done "plot_many_variables"
 
     step_start "p-value summary notebook"

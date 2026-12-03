@@ -50,6 +50,8 @@ nohup bash run_full_reprocessing.sh > reprocess_nohup.out 2>&1 &
 The optional argument is the training name (default `all_vars_<YYYY_MM_DD>`). The script checks
 at the start that the training name and the tuning study are new. Close the distribution notebooks
 (and `visualize_multiclass_probs.ipynb`, `efficiencies.ipynb`) in Jupyter before it reaches them. Flags (they can be combined):
+- `--no_create_df` / `--no_rw`: skip `create_df.py` / `create_rw_syst_df.py` and use their existing outputs
+  (e.g. `--no_create_df --no_rw` restarts after a failed detvar step)
 - `--no_detvar`: skip `create_detvar_df.py` (the existing detvar df is left untouched)
 - `--no_hp`: skip the tuning; train with the newest existing `hp_*_best_params.json`
 - `--no_train`: skip the tuning and the training (the notebooks/plots then use the existing training)
@@ -62,6 +64,10 @@ nohup bash run_full_reprocessing.sh --no_detvar --no_hp all_vars_2026_11_04 > re
 After it finishes, still to run by hand: the selection overlap plots (`selection_overlaps.ipynb`),
 the blip plots (`deexcitation_blip_checks.ipynb`, `erin_blip_studies.ipynb`), and the PROfit
 workflows (`run_profit.sh`).
+
+```
+find . -path ./.git -prune -o -type f \( -name "*.png" -o -name "*.pdf" \) -newermt "2026-12-01" -printf '%TY-%Tm-%Td %TH:%TM  %p\n' | sort
+```
 
 
 ## Creating Dataframes

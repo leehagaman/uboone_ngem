@@ -4,7 +4,7 @@ covariance_cache_location = "/nevis/riverside/data/leehagaman/ngem/intermediate_
 
 # The BDT training (training_outputs/<name>) that notebooks and scripts load by default.
 # run_full_reprocessing.sh rewrites this line after it trains a new BDT.
-most_recent_bdt_training_run = "all_vars_2026_11_21"
+most_recent_bdt_training_run = "all_vars_2026_11_29"
 
 tmp_dir = "/nevis/houston/home/leehagaman/uboone_ngem/tmp"
 

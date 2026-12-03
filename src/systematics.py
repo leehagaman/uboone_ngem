@@ -554,6 +554,14 @@ def _key_hash_detvar(sel, var, bins, use_detvar_bootstrapping, num_bootstrap_rou
     h.update(bins_arr.tobytes())
     return h.hexdigest()
 
+def _save_cache_atomically(cache_path, **arrays):
+    """Write a covariance cache file under a temporary name, then rename it into place, so another
+    process (several notebooks / plot scripts share the cache) never reads a half-written file."""
+    tmp_path = f"{cache_path[:-len('.npz')]}.tmp{os.getpid()}.npz"
+    np.savez_compressed(tmp_path, **arrays)
+    os.replace(tmp_path, cache_path)
+
+
 def get_rw_sys_frac_cov_matrices(mc_pred_df, selname, var, bins, dont_load_rw_from_systematic_cache=False, weights_df=None, net_weight_var="wc_net_weight_open_data",
                                  require_all_events=False):
 
@@ -570,7 +578,7 @@ def get_rw_sys_frac_cov_matrices(mc_pred_df, selname, var, bins, dont_load_rw_fr
 
     key_h = _key_hash(selname, var, bins)
     cache_path = f"{covariance_cache_location}/cov_{key_h}.npz"
-    np.savez_compressed(cache_path, rw_sys_frac_cov_dic=rw_sys_frac_cov_dic)
+    _save_cache_atomically(cache_path, rw_sys_frac_cov_dic=rw_sys_frac_cov_dic)
 
     return rw_sys_frac_cov_dic
 
@@ -590,6 +598,6 @@ def get_detvar_sys_frac_cov_matrices(detvar_df, selname, var, bins, dont_load_de
 
     key_h = _key_hash_detvar(selname, var, bins, use_detvar_bootstrapping, num_bootstrap_rounds_detvar, num_bootstrap_samples_detvar)
     cache_path = f"{covariance_cache_location}/detvar_cov_{key_h}.npz"
-    np.savez_compressed(cache_path, detvar_sys_frac_cov_dic=detvar_sys_frac_cov_dic)
+    _save_cache_atomically(cache_path, detvar_sys_frac_cov_dic=detvar_sys_frac_cov_dic)
 
     return detvar_sys_frac_cov_dic

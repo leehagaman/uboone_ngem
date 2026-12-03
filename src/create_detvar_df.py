@@ -15,7 +15,7 @@ from ntuple_variables.variables import blip_vars, pandora_vars, glee_vars, lante
 from postprocessing import do_orthogonalization_and_POT_weighting, add_extra_true_photon_variables, do_spacepoint_postprocessing, add_signal_categories
 from postprocessing import do_wc_postprocessing, do_pandora_postprocessing, do_lantern_postprocessing, do_combined_postprocessing, do_glee_postprocessing
 from pelee_nue_selection import add_pelee_nue_selections
-from postprocessing import add_afro_1mu1p_sel, _config_total_goal_pots, _compute_config_pot_dics, _orthogonalization_masks
+from postprocessing import add_afro_1mu1p_sel, _config_total_goal_pots, _compute_config_pot_dics, _orthogonalization_masks, orthogonalization_combined_mask
 from coh_1g_reweighting import coherent_1g_bin_index
 from blip_postprocessing import do_blip_postprocessing
 from postprocessing import remove_vector_variables
@@ -550,7 +550,11 @@ def apply_detvar_run_period_coverage_scaling(all_df, pot_dic, weight_configs):
                                "_cov_factor": list(factors.values())},
                               schema={"_detvar_class": pl.String, nrp_col: all_df.schema[nrp_col],
                                       "_cov_factor": pl.Float64})
-        all_df = all_df.join(fac_df, on=["_detvar_class", nrp_col], how="left", maintain_order="left")
+        # join only the key columns: a join on all_df would copy every column
+        all_df = all_df.with_columns(
+            all_df.select("_detvar_class", nrp_col)
+            .join(fac_df, on=["_detvar_class", nrp_col], how="left", maintain_order="left")["_cov_factor"]
+        )
         missing = all_df.filter(pl.col(wc).is_not_null() & pl.col("_cov_factor").is_null())
         if missing.height:
             raise ValueError(f"{missing.height} weighted DetVar rows in {wc} have no coverage factor: "
@@ -755,12 +759,29 @@ if __name__ == "__main__":
     # null-fill (replacing align_columns_for_concat), and reading the single combined
     # parquet back gives one defragged df at ~1x peak.  The filetype validation below
     # (after concat) still catches any empty/null filetype.
+    # The orthogonalization mask and the Int64->Int32 / Float64->Float32 downcast are applied in
+    # this stream too, so the df is never held in memory with the rows the orthogonalization drops
+    # or at 64-bit width (the ~25M-row df is ~200 GB even so).  The mask only uses raw ntuple
+    # columns, read here from the per-file parquets before the filetype corruption described below.
     _temp_detvar_path = f"{intermediate_files_location}/_temp_detvar_all_df.parquet"
-    pl.concat([pl.scan_parquet(p) for p in detvar_parts], how="diagonal_relaxed").sink_parquet(_temp_detvar_path)
+    _lf = pl.concat([pl.scan_parquet(p) for p in detvar_parts], how="diagonal_relaxed")
+    _schema = _lf.collect_schema()
+    _lf = _lf.filter(orthogonalization_combined_mask()).with_columns(
+        [pl.col(c).cast(pl.Float32) for c, dt in _schema.items() if dt == pl.Float64]
+        + [pl.col(c).clip(-2147483648, 2147483647).cast(pl.Int32) for c, dt in _schema.items() if dt == pl.Int64]
+    )
+    _lf.sink_parquet(_temp_detvar_path)
     gc.collect()
     all_df = pl.read_parquet(_temp_detvar_path)
     os.remove(_temp_detvar_path)
     gc.collect()
+    # the streamed filter must keep exactly the rows the mask keeps in each per-file parquet
+    _n_expected = sum(pl.scan_parquet(p).select(orthogonalization_combined_mask().sum()).collect().item()
+                      for p in detvar_parts)
+    if all_df.height != _n_expected:
+        raise ValueError(f"the streamed concat kept {all_df.height} rows, but the orthogonalization mask "
+                         f"keeps {_n_expected} rows of the per-file parquets")
+    print(f"kept {all_df.height} rows after the orthogonalization mask")
     print(f"all_df size: {all_df.estimated_size() / 1e9:.2f} GB")
     
     # Repair filetype/vartype after the streaming concat.  sink_parquet can corrupt
@@ -890,8 +911,9 @@ if __name__ == "__main__":
     # (The two run 3b CVs share most of their run/subrun/event numbers, but they are in
     # different groups.)
     for weight_col in (DETVAR_WEIGHT_COL, DETVAR_SCE_RECOMB2_WEIGHT_COL):
-        n_dups = (all_df.filter(pl.col(weight_col).is_not_null())
-                  .select(pl.struct(["vartype"] + DETVAR_MATCH_KEYS).is_duplicated().sum()).item())
+        # lazy, so only the key columns are filtered (an eager filter copies every column)
+        n_dups = (all_df.lazy().filter(pl.col(weight_col).is_not_null())
+                  .select(pl.struct(["vartype"] + DETVAR_MATCH_KEYS).is_duplicated().sum()).collect().item())
         if n_dups > 0:
             raise ValueError(f"Duplicate vartype/filetype/run/subrun/event within the {weight_col} DetVar group! ({n_dups} rows)")
 

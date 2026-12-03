@@ -135,6 +135,20 @@ def _orthogonalization_masks():
     return masks
 
 
+def orthogonalization_combined_mask():
+    """The union of all _orthogonalization_masks: the rows do_orthogonalization_and_POT_weighting keeps.
+    Every mask uses only raw ntuple columns, so it can also be applied when the per-file dfs are read."""
+    masks = _orthogonalization_masks()
+    return (
+        masks["ncdeltarad_overlay_true_nc_delta_rad"] | masks["nu_overlay_true_nc_delta_rad"]
+        | masks["nc_pi0_overlay_true_nc_1pi0"] | masks["nu_overlay_true_nc_1pi0"]
+        | masks["numucc_pi0_overlay_true_numucc_pi0"] | masks["nu_overlay_true_numucc_pi0"]
+        | masks["nue_overlay_true_nue_cc"] | masks["nu_overlay_true_nue_cc"]
+        | masks["nu_overlay_other"]
+        | masks["dirt"] | masks["ext"] | masks["nuwro"] | masks["gibuu"] | masks["del1g"] | masks["iso1g"] | masks["fullosc"] | masks["rad_corr_sim"] | masks["data"]
+    )
+
+
 # Filetypes whose base (cv*spline) weight is forced to 1.0: real data, cosmic
 # EXT, and NuWro / GiBUU fake data (different generators, so GENIE tune/spline weights
 # do not apply).  In configs where these play the "data" role their net weight
@@ -192,14 +206,16 @@ def report_cv_weight_source_mismatch(df, tol=0.05):
         & pl.col(GENIE_CV_WEIGHT_COL).is_finite() & (pl.col(GENIE_CV_WEIGHT_COL) > 0)
         & ~pl.col("filetype").is_in(list(UNIT_BASE_WEIGHT_FILETYPES))
     )
+    # lazy, so only the columns used here are filtered (an eager filter copies every column)
     rep = (
-        df.filter(valid)
+        df.lazy().filter(valid)
         .group_by("filetype")
         .agg([
             pl.len().alias("n_valid"),
             (((pl.col(GENIE_CV_WEIGHT_COL) / pl.col(WC_CV_WEIGHT_COL)) - 1).abs() > tol).mean().alias("frac_mismatch"),
         ])
         .sort("filetype")
+        .collect()
     )
     print(f"  CV weight source check ({GENIE_CV_WEIGHT_COL} vs {WC_CV_WEIGHT_COL}, |ratio-1| > {tol:.0%}):")
     for row in rep.iter_rows(named=True):
@@ -354,7 +370,11 @@ def _add_config_weight_columns(df, pot_dic, masks, config):
         valid_row = valid_row & ~pl.col("filetype").is_in(list(exclude_filetypes))
 
     # validate denominator on the rows that should have a weight
-    check_df = df.filter(valid_row)
+    # lazy with only the columns needed here: an eager filter copies every column, which the
+    # ~25M-row DetVar df cannot afford
+    check_df = (df.lazy().filter(valid_row)
+                .select(list(dict.fromkeys([eventtype_pot_col, goal_col, "filetype", "detailed_run_period", nrp_col])))
+                .collect())
     if check_df[eventtype_pot_col].is_null().any() or (check_df[eventtype_pot_col] == 0).any():
         num_null = check_df[eventtype_pot_col].is_null().sum()
         num_zero = (check_df[eventtype_pot_col] == 0).sum()
@@ -391,7 +411,7 @@ def _add_config_weight_columns(df, pot_dic, masks, config):
     )
     df = df.with_columns(weight_expr.alias(weight_col))
 
-    weight_check_df = df.filter(valid_row)
+    weight_check_df = df.lazy().filter(valid_row).select(weight_col).collect()
     if weight_check_df[weight_col].is_null().any() or weight_check_df[weight_col].is_nan().any() or weight_check_df[weight_col].is_infinite().any():
         num_null = weight_check_df[weight_col].is_null().sum()
         num_nan = weight_check_df[weight_col].is_nan().sum()
@@ -441,16 +461,13 @@ def do_orthogonalization_and_POT_weighting(df, pot_dic, weight_configs):
 
     # ── Orthogonalization: keep only the events we want (config-independent) ──
     print("applying combined (orthogonalization) mask...")
-    combined_mask = (
-        masks["ncdeltarad_overlay_true_nc_delta_rad"] | masks["nu_overlay_true_nc_delta_rad"]
-        | masks["nc_pi0_overlay_true_nc_1pi0"] | masks["nu_overlay_true_nc_1pi0"]
-        | masks["numucc_pi0_overlay_true_numucc_pi0"] | masks["nu_overlay_true_numucc_pi0"]
-        | masks["nue_overlay_true_nue_cc"] | masks["nu_overlay_true_nue_cc"]
-        | masks["nu_overlay_other"]
-        | masks["dirt"] | masks["ext"] | masks["nuwro"] | masks["gibuu"] | masks["del1g"] | masks["iso1g"] | masks["fullosc"] | masks["rad_corr_sim"] | masks["data"]
-    )
-    df = df.filter(combined_mask)
-    gc.collect()
+    combined_mask = orthogonalization_combined_mask()
+    # a filter copies every column, so skip it when every row passes (create_detvar_df applies
+    # the mask while reading, and a second full copy of the DetVar df does not fit in memory)
+    n_keep = df.select(combined_mask.sum()).item()
+    if n_keep < original_length:
+        df = df.filter(combined_mask)
+        gc.collect()
 
     # ── Base weight: cv*spline (Pandora weightTune*weightSpline, see GENIE_CV_WEIGHT_COL),
     #    forced to 1.0 for data/ext/nuwro/gibuu and invalid ──
@@ -1380,7 +1397,9 @@ def do_wc_postprocessing(df):
         spx  = np.asarray(_sp_x[i], dtype=float)
         spy  = np.asarray(_sp_y[i], dtype=float)
         spz  = np.asarray(_sp_z[i], dtype=float)
-        m0 = cids == rid0; m1 = cids == rid1
+        # A few spacepoints are NaN (e.g. one in run 4d nue LYAtt DetVar hist_5); they would make the SVD fail
+        finite = np.isfinite(spx) & np.isfinite(spy) & np.isfinite(spz)
+        m0 = (cids == rid0) & finite; m1 = (cids == rid1) & finite
         if m0.sum() < 3 or m1.sum() < 3:
             _append_pca_nan(); continue
         pts0 = np.column_stack([spx[m0], spy[m0], spz[m0]])
@@ -1790,10 +1809,13 @@ def _add_signal_category(all_df, name, queries, labels, debug_columns=None, veri
                        if c in all_df.columns), None)
     print(f"\n{name} signal categories (weighted by {weight_col or 'unweighted count'}):")
     for i, label in enumerate(labels):
-        sub = all_df.filter(pl.col(col_name) == i)
-        wsum = sub[weight_col].sum() if weight_col is not None else None
+        in_cat = pl.col(col_name) == i
+        n_cat, wsum = all_df.select(
+            in_cat.sum(),
+            pl.col(weight_col).filter(in_cat).sum() if weight_col is not None else pl.lit(None),
+        ).row(0)
         wsum = 0.0 if wsum is None else wsum
-        print(f"    {label}: {wsum:.2f} ({sub.height})")
+        print(f"    {label}: {wsum:.2f} ({n_cat})")
 
     # Coalesce nulls so a null condition counts as not-matched (otherwise the
     # cast-to-Int8 sum would be null and slip past the count check).
