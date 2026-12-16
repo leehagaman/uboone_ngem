@@ -9,7 +9,7 @@ import matplotlib.gridspec as gridspec
 from .signal_categories import *
 from .systematics import get_rw_sys_frac_cov_matrices, get_detvar_sys_frac_cov_matrices, get_data_stat_cov, get_pred_stat_cov
 from .systematics import get_significance, get_significance_from_p_value, chi2_decomposition
-from .df_helpers import get_vals, detvar_weight_col, DETVAR_WEIGHT_COL, DETVAR_MATCH_KEYS
+from .df_helpers import get_vals, detvar_weight_col, collect_detvar_columns, DETVAR_WEIGHT_COL, DETVAR_MATCH_KEYS
 from .file_locations import intermediate_files_location
 
 
@@ -701,6 +701,11 @@ def make_histogram_plot(
         raise ValueError("include_sys_breakdown_panels requires use_rw_systematics and use_detvar_systematics to be True")
     if include_detvar_variation_panels and not use_detvar_systematics:
         raise ValueError("include_detvar_variation_panels requires use_detvar_systematics to be True")
+
+    if isinstance(detvar_df, pl.LazyFrame):
+        # the DetVar code below needs an eager df; collect only the columns it uses (reading the whole
+        # DetVar file would take ~160 GB)
+        detvar_df = collect_detvar_columns(detvar_df, var)
 
     if pred_and_data_sel_df is not None:
         pred_sel_df = pred_and_data_sel_df.filter(pl.col("filetype") != "data")

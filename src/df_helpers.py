@@ -97,6 +97,21 @@ def get_vals(df, var):
         vals = vals.to_numpy()
     return vals
 
+# plotted "variables" that are expressions of other columns (handled in get_vals)
+DERIVED_VAR_COLUMNS = {
+    "(wc_flash_measPe - wc_flash_predPe) / wc_flash_predPe": ["wc_flash_measPe", "wc_flash_predPe"],
+    "wc_WCPMTInfoChi2 / wc_WCPMTInfoNDF": ["wc_WCPMTInfoChi2", "wc_WCPMTInfoNDF"],
+}
+
+
+def collect_detvar_columns(detvar_lf, var):
+    """Collect a lazy DetVar df with only the columns the DetVar covariance and variation plots use:
+    vartype, both CV-group weight columns, the match keys, and the plotted variable."""
+    names = detvar_lf.collect_schema().names()
+    cols = ["vartype", DETVAR_WEIGHT_COL, DETVAR_SCE_RECOMB2_WEIGHT_COL] + DETVAR_MATCH_KEYS + DERIVED_VAR_COLUMNS.get(var, [var])
+    return detvar_lf.select([c for c in dict.fromkeys(cols) if c in names]).collect()
+
+
 def align_columns_for_concat(dfs):
     # Find all columns across all DataFrames
     all_cols = {col for df in dfs for col in df.columns}
