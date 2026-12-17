@@ -148,18 +148,21 @@ make -j 30;
 cd /nevis/manannan/share/leehagaman/PROfit/ngem/outputs;
 ```
 
-`run_profit.sh` uses the compiled PROfit in `<profit_location>/build/bin`, runs `process` (builds the binary
-caches from the root files), `plot` (pre-fit error bands), and a systematics-only `profile` twice,
-normally and with `--legacy-postfit-error` (output quantifier `legacypostfiterror`). It merges the
-20 per-channel pages of each plot PDF into one 4x5 grid page (+ jpg) with `src/pdf_grid.py`.
-All plots go to `plots/profit/<tag>/`. The rest of the outputs (binary caches, root files, text
-outputs, a copy of the XML used, and the logs of each step) stay in
-`<profit_output_location>/<tag>/`. Both locations are set in `src/file_locations.py`.
-`profile` takes a while, so run it in the background:
+`run_profit.sh` runs every study in one go (open data, runs 1-5 full-prediction Asimov, NuWro and
+GiBUU fake data): it writes the nominal PROfit input files (`save_PROfit_rootfiles.py`), regenerates the
+derived XMLs (`profit_xmls/make_derived_xmls.py`: flat-prior Delta-chi2 tests, NC Delta radiative 0p/Np
+split, fake-data and Asimov variants), runs PROfit on each XML with the compiled binary in
+`<profit_location>/build/bin` (`process`, then `plot` + `profile` + legacy-error `profile` for the
+baselines, `profile` for the flat-prior tests, `profile` + 2D `surface` for the 0p/Np split), and makes
+the final plots (`src/plot_profit_results.py`). All outputs go to `<profit_output_location>/<run tag>/`:
+one directory per XML (binary caches, root/text outputs, PROfit PDFs with merged grids from
+`src/pdf_grid.py`, the XML used, per-step logs) and `plots/` with the final Delta-chi2 and contour plots
+and `summary.txt`. See the header of `run_profit.sh` for the options (`--studies`, `--no_rootfiles`,
+`--with_detvar`, `--force`, `--plots_only`). It takes a few hours, so run it in the background:
 ```
-nohup bash run_profit.sh bagels_full_open_data open_data_2026_11_05 > profit_nohup.out 2>&1 &
+nohup bash run_profit.sh profit_2026_12_17 > run_profit_nohup.out 2>&1 &
 ```
-`NTHREAD` (default 40, for `profile`) can be set in the environment. `process` saves the processed inputs as `<tag>_*.bin` caches, which `plot` and
+`NTHREAD` (default 40) can be set in the environment. `process` saves the processed inputs as `<tag>_*.bin` caches, which `plot` and
 `profile` load (refusing them if the XML hash changed), so use a new tag for each new XML or set of
 root files to keep older results.
 
