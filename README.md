@@ -155,10 +155,11 @@ split, fake-data and Asimov variants), runs PROfit on each XML with the compiled
 `<profit_location>/build/bin` (`process`, then `plot` + `profile` + legacy-error `profile` for the
 baselines, `profile` for the flat-prior tests, `profile` + 2D `surface` for the 0p/Np split), and makes
 the final plots (`src/plot_profit_results.py`). All outputs go to `<profit_output_location>/<run tag>/`:
-one directory per XML (binary caches, root/text outputs, PROfit PDFs with merged grids from
-`src/pdf_grid.py`, the XML used, per-step logs) and `plots/` with the final Delta-chi2 and contour plots
-and `summary.txt`. See the header of `run_profit.sh` for the options (`--studies`, `--no_rootfiles`,
-`--with_detvar`, `--force`, `--plots_only`). It takes a few hours, so run it in the background:
+one directory per XML (binary caches, root/text outputs, PROfit PDFs, JPEG grids of the histograms from
+`src/pdf_grid.py`, the XML used, per-step logs). The final Delta-chi2 and contour plots and `summary.txt` go to
+`plots/profit/<run tag>/` in this repo, together with a copy (per XML) of the merged histogram arrays and the
+pull-ordered vertical pull plots. See the header of `run_profit.sh` for the options (`--studies`, `--no_rootfiles`,
+`--with_detvar`, `--force`, `--plots_only`, `--only <xml name substrings>`). It takes a few hours, so run it in the background:
 ```
 nohup bash run_profit.sh profit_2026_12_17 > run_profit_nohup.out 2>&1 &
 ```

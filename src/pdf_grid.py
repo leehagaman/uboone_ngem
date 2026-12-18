@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Arrange a multi-page PDF into a single-page grid (default 4 rows x 5 cols).
+"""Arrange a multi-page PDF into a single-page grid (default 4 rows x 5 cols), plus a JPEG of it
+(--jpeg-only keeps only the JPEG).
 
 Each input page is rotated 90 CW (to bring landscape ROOT plots upright) and
 optionally trimmed so cells abut tightly. --trim takes a single value or four
@@ -98,14 +99,21 @@ def main():
                    help="Source page extent to use (default: crop)")
     p.add_argument("--jpeg-dpi", type=int, default=200,
                    help="Resolution for the companion JPEG (default: 200)")
+    p.add_argument("--jpeg-only", action="store_true",
+                   help="Keep only the JPEG (the grid PDF of many vector plots can be ~100 MB); "
+                        "the grid PDF is written to a temporary file and deleted")
     args = p.parse_args()
 
-    make_grid(args.input, args.output, args.rows, args.cols,
-              args.trim, args.box)
-
     base, ext = os.path.splitext(args.output)
-    jpeg_path = (base if ext.lower() == ".pdf" else args.output) + ".jpg"
-    render_jpeg(args.output, jpeg_path, args.jpeg_dpi)
+    jpeg_path = (base if ext.lower() in (".pdf", ".jpg") else args.output) + ".jpg"
+    pdf_path = (base + ".tmp_grid.pdf") if args.jpeg_only else args.output
+    try:
+        make_grid(args.input, pdf_path, args.rows, args.cols,
+                  args.trim, args.box)
+        render_jpeg(pdf_path, jpeg_path, args.jpeg_dpi)
+    finally:
+        if args.jpeg_only and os.path.exists(pdf_path):
+            os.remove(pdf_path)
     return 0
 
 

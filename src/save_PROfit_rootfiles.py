@@ -324,8 +324,8 @@ OUTPUT_SCALAR_COLUMNS = [
 # Gaussian).  0p / Np = no / at least one true primary proton above 35 MeV kinetic energy.
 #   name: (truth flag column, XML knobvals, sigma_frac)
 TRUTH_NORM_KNOBS = {
-    "NormNCDeltaRad0p": ("truth_ncdeltarad_0p", [-1, 0, 1, 2, 3, 4, 5], 1.0),
-    "NormNCDeltaRadNp": ("truth_ncdeltarad_Np", [-1, 0, 1, 2, 3, 4, 5], 1.0),
+    "NormNCDeltaRad0p": ("truth_ncdeltarad_0p", list(range(-1, 15)), 1.0),   # scale 0x to 15x
+    "NormNCDeltaRadNp": ("truth_ncdeltarad_Np", list(range(-1, 15)), 1.0),
     "NormCCDeltaRad":   ("truth_ccdeltarad",    [-2, -1, 0, 1, 2],      0.5),
 }
 

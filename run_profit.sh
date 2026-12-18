@@ -22,14 +22,14 @@
 #      nuwro and gibuu: baseline, flat_ncdelta, ncdelta_0pNp (no NC coherent 1g prediction).
 #      A failed XML is reported and the next one runs. A finished XML leaves a .done file in its directory and is
 #      skipped when the same run tag is rerun (to resume after a failure); --force reruns everything.
-#   4. final plots (src/plot_profit_results.py) in <run dir>/plots/: per study and parameter one Delta-chi2 plot
+#   4. final plots (src/plot_profit_results.py) in the repo's plots/profit/<run tag>/: per study and parameter one Delta-chi2 plot
 #      with the Gaussian prior alone, the flat-prior posterior and the Gaussian-prior posterior; the 0p vs Np
 #      contours per study and overlaid; summary.txt with every interval
 #
 # Everything goes to <profit_output_location>/<run tag>/ (profit_output_location from src/file_locations.py):
 #   <xml name>/                        the XML copy, PROfit binary caches, root/text outputs, PROfit's PDFs
-#                                      (+ merged grids), and per step <step>.log (PROfit --log) and <step>.out
-#   plots/                             the final plots of step 4
+#                                      (+ merged-grid JPEGs), and per step <step>.log (PROfit --log) and <step>.out
+#   (the final plots of step 4 go to the repo's plots/profit/<run tag>/ instead)
 #   run_profit.log                     a copy of this script's output
 #   save_PROfit_rootfiles_<study>.log  step 1 logs
 #
@@ -41,6 +41,8 @@
 #   --with_detvar       also rewrite the DetVar ROOT files in step 1
 #   --force             rerun XMLs that already finished under this run tag
 #   --plots_only        only step 4, on an existing run tag
+#   --only a,b,...      only run the XMLs whose name contains one of these strings (e.g. --only ncdelta_0pNp);
+#                       the final plots still use every finished XML of the run tag
 # Environment: NTHREAD (default 40). Uses the compiled <profit_location>/build/bin/PROfit (recompile it yourself
 # after updating PROfit).
 
@@ -53,6 +55,7 @@ DO_ROOTFILES=1
 WITH_DETVAR=0
 FORCE=0
 PLOTS_ONLY=0
+ONLY=""
 RUN_TAG=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -62,6 +65,8 @@ while [ $# -gt 0 ]; do
         --with_detvar) WITH_DETVAR=1 ;;
         --force) FORCE=1 ;;
         --plots_only) PLOTS_ONLY=1 ;;
+        --only) ONLY="$2"; shift ;;
+        --only=*) ONLY="${1#*=}" ;;
         -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) echo "unknown option: $1"; exit 1 ;;
         *) [ -z "$RUN_TAG" ] || { echo "more than one run tag given: $RUN_TAG, $1"; exit 1; }; RUN_TAG="$1" ;;
@@ -104,8 +109,8 @@ merge_grids() {  # <xml output dir>
                          "*_v1_PROfile_hists.pdf:merged_hist_plots" \
                          "*_legacypostfiterror_PROfile_hists.pdf:merged_hist_plots_legacypostfiterror"; do
         for src in ${p%%:*}; do
-            [ -f "$src" ] && [ ! -f "${p##*:}.pdf" ] && \
-                python "$REPO_DIR/src/pdf_grid.py" "$src" "${p##*:}.pdf" --trim 20,0,20,0 > /dev/null 2>&1
+            [ -f "$src" ] && [ ! -f "${p##*:}.jpg" ] && \
+                python "$REPO_DIR/src/pdf_grid.py" "$src" "${p##*:}.jpg" --jpeg-only --trim 20,0,20,0 > /dev/null 2>&1
         done
     done)
 }
@@ -153,9 +158,9 @@ run_xml() {
             "${fit[@]}" "${prof[@]}" profile --legacy-postfit-error || return 1
     fi
     if [ "$mode" = 2d ]; then
-        # grid points sit at the lower bin edges: 31 x 31 points at theta = -1.0, -0.8, ..., 5.0 (scale 0x to 6x)
+        # grid points sit at the lower bin edges: 61 x 61 points at theta = -1.0, -0.75, ..., 14.0 (scale 0x to 15x)
         step surface surface "${common[@]}" "${fit[@]}" surface --xvar NormNCDeltaRad0p --yvar NormNCDeltaRadNp \
-            --linx --liny --xlo -1 --xhi 5.2 --ylo -1 --yhi 5.2 -g 31 || return 1
+            --linx --liny --xlo -1 --xhi 14.25 --ylo -1 --yhi 14.25 -g 61 || return 1
     fi
     touch "$out/.done"
     echo "[$(stamp)] $name: all done ($(( (SECONDS - t_all) / 60 )) min)"
@@ -192,6 +197,16 @@ if [ "$PLOTS_ONLY" != 1 ]; then
             case "$v" in ncdelta_0pNp) XML_JOBS+=("${b}_$v:2d") ;; *) XML_JOBS+=("${b}_$v:flat") ;; esac
         done
     done
+    if [ -n "$ONLY" ]; then
+        kept=()
+        for job in "${XML_JOBS[@]}"; do
+            for pat in ${ONLY//,/ }; do
+                case "${job%%:*}" in *"$pat"*) kept+=("$job"); break ;; esac
+            done
+        done
+        [ ${#kept[@]} -gt 0 ] || die "--only $ONLY matches none of: ${XML_JOBS[*]}"
+        XML_JOBS=("${kept[@]}")
+    fi
     missing=""
     for job in "${XML_JOBS[@]}"; do
         for f in $(grep -o 'filename="[^"]*\.root"' "profit_xmls/${job%%:*}.xml" | sed 's/filename="//; s/"$//' | sort -u); do
@@ -202,12 +217,14 @@ if [ "$PLOTS_ONLY" != 1 ]; then
 $missing"
     for s in ${STUDIES//,/ }; do
         nominal=$(grep -o 'filename="[^"]*minimal_withspline[^"]*"' "profit_xmls/$(base_xml "$s").xml" | head -1 | sed 's/filename="//; s/"$//')
-        python - "$nominal" <<'EOF' || die "$nominal has no NormNCDeltaRad0p branch (written before the knob existed): rerun without --no_rootfiles"
+        nknob=$(grep -o 'plotname="NormNCDeltaRad0p" knobvals="[^"]*"' "profit_xmls/$(base_xml "$s")_ncdelta_0pNp.xml" | sed 's/.*knobvals="//; s/"$//' | tr ',' '\n' | wc -l)
+        python - "$nominal" "$nknob" <<'EOF' || die "$nominal has no NormNCDeltaRad0p branch with $nknob knob values (written by an older save_PROfit_rootfiles.py): rerun without --no_rootfiles"
 import sys
 import ROOT
 f = ROOT.TFile.Open(sys.argv[1])
 t = f.Get("tree") if f else None
-sys.exit(0 if t and t.GetBranch("NormNCDeltaRad0p") else 1)
+ok = bool(t and t.GetBranch("NormNCDeltaRad0p")) and t.GetEntry(0) > 0 and len(t.NormNCDeltaRad0p) == int(sys.argv[2])
+sys.exit(0 if ok else 1)
 EOF
     done
 
@@ -231,4 +248,4 @@ if [ ${#FAILED[@]} -gt 0 ]; then
     printf '  %s\n' "${FAILED[@]}"
     exit 1
 fi
-echo "[$(stamp)] all done: outputs in $RUN_DIR, final plots in $RUN_DIR/plots"
+echo "[$(stamp)] all done: outputs in $RUN_DIR, final plots in plots/profit/$RUN_TAG"
