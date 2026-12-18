@@ -59,6 +59,8 @@ PARAMS_1D = {
                                  # published MicroBooNE data result vs x_Delta (shown with open data only)
                                  ref_curves=[("microboone_ncdelta_xdelta_dchi2_WC_Pandora_digitized.csv",
                                               r"$\Delta\chi^2$ digitized data Wire-Cell + Pandora")],
+                                 # the overall scale is x_Delta itself: MiniBooNE x_Delta bands as in the 2D plots
+                                 miniboone=True,
                                  label=r"NC $\Delta\to N\gamma$ branching-ratio scale (×GENIE)"),
     "NormNCCoh1g": dict(suffix="_flat_nccoh1g", sigma_frac=1.0, short="nc_coh_1g",
                         label=r"NC coherent 1$\gamma$ cross-section scale (×nominal)",
@@ -201,6 +203,26 @@ def draw_ref_curves(ax, ref_curves):
         ax.plot(x, y, "-.", color=DIGITIZED_COLOR, lw=2.0, zorder=2, label=label)
 
 
+def draw_miniboone_1d(ax):
+    """MiniBooNE x_Delta = 3.18 +- 2.18/4.8 1/2/3 sigma bands (as draw_miniboone, for the overall scale)."""
+    for n in (3, 2, 1):
+        ax.axvspan(MINIBOONE_X_DELTA - n * MINIBOONE_X_DELTA_ERR, MINIBOONE_X_DELTA + n * MINIBOONE_X_DELTA_ERR,
+                   color=MINIBOONE_COLORS[n], lw=0, zorder=0)
+    return [mpatches.Patch(fc=MINIBOONE_COLORS[n], label=f"MiniBooNE {n}$\\sigma$") for n in (1, 2, 3)]
+
+
+def legend_with(ax, extra_handles, **kw):
+    """Legend with extra handles; with extra handles (MiniBooNE bands) the legend is long, so it goes outside the
+    axes on the right (the figure is widened to keep the axes size)."""
+    handles, _ = ax.get_legend_handles_labels()
+    if extra_handles:
+        fig = ax.get_figure()
+        w, h = fig.get_size_inches()
+        fig.set_size_inches(w + 3.6, h)
+        kw = dict(kw, loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0)
+    ax.legend(handles=handles + list(extra_handles or []), **kw)
+
+
 def draw_ref_limits(ax, ref_limits, ymax=9.0):
     """Previous 90% CL upper limits: dashed vertical line with a leftward arrow, a label, and a point where it
     crosses the 90% CL (1 dof) Delta-chi2 line."""
@@ -254,8 +276,9 @@ def plot_1d(run_dir, study, param, cfg, outdir, log):
     draw_ref_limits(ax, cfg.get("ref_limits"))
     if study == "open_data":
         draw_ref_curves(ax, cfg.get("ref_curves"))
+    mb = draw_miniboone_1d(ax) if cfg.get("miniboone") else []
     ax.set_title(f"{label}: {param}", fontsize=10)
-    ax.legend(fontsize=9, loc="upper right")
+    legend_with(ax, mb, fontsize=9, loc="upper right")
     fig.tight_layout()
     stem = os.path.join(outdir, f"dchi2_{cfg['short']}_{study}")
     for ext in ("pdf", "png"):
@@ -265,7 +288,8 @@ def plot_1d(run_dir, study, param, cfg, outdir, log):
     return True
 
 
-def plot_1d_all_studies(scans_by_study, sigma_frac, xlabel, title, stem, log, ref_limits=None, ref_curves=None):
+def plot_1d_all_studies(scans_by_study, sigma_frac, xlabel, title, stem, log, ref_limits=None, ref_curves=None,
+                        miniboone=False):
     """Overlay of the flat-prior posteriors of several studies; scans_by_study: {study: (theta, dchi2)}.
     sigma_frac = None: no Gaussian prior reference curve."""
     if len(scans_by_study) < 2:
@@ -298,8 +322,9 @@ def plot_1d_all_studies(scans_by_study, sigma_frac, xlabel, title, stem, log, re
     draw_ref_limits(ax, ref_limits)
     if "open_data" in scans_by_study:
         draw_ref_curves(ax, ref_curves)
+    mb = draw_miniboone_1d(ax) if miniboone else []
     ax.set_title(title, fontsize=10)
-    ax.legend(fontsize=9, loc="upper right")
+    legend_with(ax, mb, fontsize=9, loc="upper right")
     save(fig, stem)
     log(f"saved {stem}.pdf")
     return True
@@ -318,7 +343,8 @@ def plot_1d_flat_overlays(run_dir, outdir, log):
             sub = {k: v for k, v in scans.items() if k in studies}
             n += plot_1d_all_studies(sub, cfg["sigma_frac"], cfg["label"], f"{param}: flat-prior posteriors",
                                      os.path.join(outdir, f"dchi2_{cfg['short']}_{tag}_flat"), log,
-                                     ref_limits=cfg.get("ref_limits"), ref_curves=cfg.get("ref_curves"))
+                                     ref_limits=cfg.get("ref_limits"), ref_curves=cfg.get("ref_curves"),
+                                     miniboone=cfg.get("miniboone", False))
     for param, short, label in ((X2D, "ncdelta_Np", LABEL_X2D), (Y2D, "ncdelta_0p", LABEL_Y2D)):
         scans = {}
         for study, (_, base_xml) in STUDIES.items():
@@ -339,7 +365,47 @@ def plot_1d_flat_overlays(run_dir, outdir, log):
 # pull-ordered vertical pull plots.
 COPY_PATTERNS = ["merged_plots.jpg", "merged_hist_plots.jpg", "merged_hist_plots_legacypostfiterror.jpg",
                  "{xml}_v1_PROfile_vertical_pullordered.pdf",
-                 "{xml}_legacypostfiterror_PROfile_vertical_pullordered.pdf"]
+                 "{xml}_legacypostfiterror_PROfile_vertical_pullordered.pdf",
+                 "{xml}_v1_PROfile_postfit_covariance_pulls.pdf"]
+
+# Single pages pulled out of the spline + covariance fit's covariance pull PDF (cropped to the drawn area): the
+# per-systematic leading-mode pulls and the per-systematic shares of the covariance pull chi^2, each the first
+# page (top 25 systematics). Pages are found by their title text, since the number of mode/bin pages varies.
+COV_PULL_PAGES = {"cov_syst_pulls": "pull", "cov_syst_chi2_share": "chi2"}
+
+
+def extract_cov_pull_pages(pdf_path, dst_stem, log):
+    import subprocess
+    import pypdf
+    reader = pypdf.PdfReader(pdf_path)
+    found = {}
+    for i, page in enumerate(reader.pages):
+        text = page.extract_text()
+        if "Covariance systematics 0" not in text:
+            continue
+        kind = "chi2" if "χ" in text else "pull"
+        found.setdefault(kind, i)
+    for suffix, kind in COV_PULL_PAGES.items():
+        if kind not in found:
+            log(f"  {os.path.basename(pdf_path)}: no '{kind}' covariance systematics page found")
+            continue
+        i = found[kind]
+        # PROfit pages are rotated with an offset crop box: flatten the page first, then crop to the drawn area
+        flat = f"{dst_stem}_{suffix}.tmp.pdf"
+        subprocess.run(["pdftocairo", "-pdf", "-f", str(i + 1), "-l", str(i + 1), pdf_path, flat], check=True)
+        bbox = subprocess.run(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=bbox", flat],
+                              capture_output=True, text=True).stderr
+        hires = [ln for ln in bbox.splitlines() if ln.startswith("%%HiResBoundingBox:")]
+        page = pypdf.PdfReader(flat).pages[0]
+        if hires:
+            x0, y0, x1, y1 = (float(v) for v in hires[0].split()[1:])
+            pad = 4
+            page.mediabox = page.cropbox = pypdf.generic.RectangleObject([x0 - pad, y0 - pad, x1 + pad, y1 + pad])
+        writer = pypdf.PdfWriter()
+        writer.add_page(page)
+        with open(f"{dst_stem}_{suffix}.pdf", "wb") as f:
+            writer.write(f)
+        os.remove(flat)
 
 
 def copy_profit_plots(run_dir, outdir, log):
@@ -357,7 +423,10 @@ def copy_profit_plots(run_dir, outdir, log):
         for nm in names:
             shutil.copy2(os.path.join(src_dir, nm), os.path.join(dst_dir, nm))
         n += len(names)
-    log(f"\ncopied {n} PROfit histogram-array and pull plots to {outdir}/<xml name>/")
+        cov_pdf = f"{xml}_v1_PROfile_postfit_covariance_pulls.pdf"
+        if cov_pdf in names:
+            extract_cov_pull_pages(os.path.join(src_dir, cov_pdf), os.path.join(dst_dir, f"{xml}_v1"), log)
+    log(f"\ncopied {n} PROfit histogram-array, pull and covariance pull plots to {outdir}/<xml name>/")
 
 
 # ---------------------------------------------------------------------------- 2D plots
