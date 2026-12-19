@@ -10,16 +10,17 @@ writer that PROfit's SetBranchAddress pattern expects):
     (two CV files, one per DetVar CV group: _CV_ for the LY / WireMod variations and
     _CV_sce_recomb2_ for SCE / Recomb2; see df_helpers.detvar_weight_col)
 
-Two "studies" share every writer and differ only in what plays prediction and data
+Three "studies" share every writer and differ only in what plays prediction and data
 (see STUDIES):
 
   * default:  runs 1-5 open-data weighting (wc_net_weight_open_data).  Prediction =
               overlays + EXT + dirt (+ the reweighted rad-corr / coherent-1g samples),
               data = real data.
-  * --nuwro:  NuWro fake-data study (wc_net_weight_nuwro).  Prediction = overlays (+
-              the reweighted samples) normalized per run period to the NuWro POT with the
-              run 4b/4d/4bcd overlays folded into the 4c group; EXT and dirt have no
-              weight in that config and are left out.  Data = the NuWro fake data,
+  * --nuwro:  NuWro fake-data study (wc_net_weight_nuwro).  Prediction = overlays only,
+              normalized per run period to the NuWro POT with the run 4b/4d/4bcd
+              overlays folded into the 4c group.  EXT and dirt have no weight in that
+              config, and the rad-corr / coherent-1g samples are not in the fake data,
+              so all four are left out.  Data = the NuWro fake data,
               written with isdata == 1 (and isnuwro == 1) so an open-data PROfit XML
               applies unchanged; it keeps its own NuWro-config weight, gets unit spline
               branches like real data, and is kept whole (never in the train/test
@@ -27,10 +28,24 @@ Two "studies" share every writer and differ only in what plays prediction and da
               expected-full-dataset POT to the NuWro POT so the CV / variation mix
               matches the prediction.  The total NuWro POT (for the XML pot attributes)
               is printed.
+  * --full-pred-asimov:  runs 1-5 full-prediction Asimov study (wc_net_weight_full_pred, every
+              period scaled to the expected full-dataset data POT).  Prediction = everything
+              in the open-data prediction (overlays, EXT, dirt, rad-corr, coherent 1g); no
+              data role (PROfit uses the CV prediction as Asimov fake data when the XML has
+              no <data> section).  The DetVar weights already target the expected
+              full-dataset POT, so this study reuses the open-data DetVar files and writes
+              none of its own.
+  * --gibuu:  GiBUU fake-data study (wc_net_weight_gibuu), set up like --nuwro.  GiBUU
+              exists only for run 4c, so only the run 4b/4c/4d overlays (folded into one
+              4c group) carry a weight: the prediction keeps just those rows, and the DetVar
+              files keep only the run 4b/4c/4d DetVar events, rescaled to the GiBUU POT.
+              The GiBUU fake data is written with isdata == 1.
 
 Usage:
     python src/save_PROfit_rootfiles.py                    # open data: splines + detvar
     python src/save_PROfit_rootfiles.py --nuwro            # NuWro fake-data study
+    python src/save_PROfit_rootfiles.py --gibuu            # GiBUU fake-data study
+    python src/save_PROfit_rootfiles.py --full-pred-asimov # runs 1-5 full-prediction Asimov study
     python src/save_PROfit_rootfiles.py --no-detvar        # nominal only
     python src/save_PROfit_rootfiles.py --training all_vars
 """
@@ -44,7 +59,7 @@ import polars as pl
 import xgboost as xgb
 from tqdm import tqdm
 
-from file_locations import intermediate_files_location
+from file_locations import intermediate_files_location, most_recent_bdt_training_run
 from df_helpers import format_duration
 from df_helpers import detvar_weight_col, DETVAR_WEIGHT_COL, DETVAR_SCE_RECOMB2_WEIGHT_COL
 from df_helpers import select_bdt_test_events
@@ -60,7 +75,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Configuration
 # ============================================================================
 
-DEFAULT_TRAINING = "all_vars_2026_11_04"
+DEFAULT_TRAINING = most_recent_bdt_training_run
 
 # Filetypes with no GENIE spline weights that are written with constant unit spline
 # branches (the data role of each study, and EXT when it is part of the prediction).
@@ -91,7 +106,18 @@ DETVAR_TO_NUWRO_RUN_PERIOD = {
     "5": "5",
 }
 
-# The two studies.  Prediction / excluded filetypes are explicit allowlists: every
+# DetVar detailed_run_period -> GiBUU normalizing run period, for the --gibuu DetVar rescale.
+# GiBUU only has run 4c (weighted with the run 4b/4c/4d overlays), so the DetVar events of
+# every other run period are dropped (the study sets detvar_drop_unmapped).
+DETVAR_TO_GIBUU_RUN_PERIOD = {"4b": "4c", "4c": "4c", "4d": "4c", "4bcd": "4c"}
+
+# Fake-data prediction: overlays only.  No EXT or dirt (not part of the fake data), and no
+# rad-corr / coherent-1g samples (not in the NuWro or GiBUU generators' predictions).
+FAKE_DATA_PREDICTION_FILETYPES = [
+    "nu_overlay", "nue_overlay", "nc_pi0_overlay", "ncdeltarad_overlay", "numucc_pi0_overlay",
+]
+
+# The studies.  Prediction / excluded filetypes are explicit allowlists: every
 # filetype found in all_df must be in one of prediction_filetypes, excluded_filetypes
 # or be the data_filetype, otherwise the script raises -- so a new sample has to be
 # classified on purpose.  The raw 1g overlays are excluded everywhere (kept only through
@@ -123,15 +149,14 @@ STUDIES = {
         net_weight_col="wc_net_weight_nuwro",
         weight_config_name="nuwro",
         data_filetype="nuwro_fake_data",
-        prediction_filetypes=[
-            "nu_overlay", "nue_overlay", "nc_pi0_overlay", "ncdeltarad_overlay", "numucc_pi0_overlay",
-            "numucc_rad_corr_sim", "NC_coherent_1g_reweighted",
-        ],
+        prediction_filetypes=FAKE_DATA_PREDICTION_FILETYPES,
         excluded_filetypes=[
             "data",                          # real data: not part of the fake-data study
             "ext",                           # no weight in the NuWro config (no beam-off in the fake data)
             "dirt_overlay",                  # no weight in the NuWro config (no dirt in the fake data)
-            "gibuu_fake_data",               # GiBUU fake data (no PROfit study yet)
+            "numucc_rad_corr_sim",           # not in the NuWro prediction
+            "NC_coherent_1g_reweighted",     # not in the NuWro prediction
+            "gibuu_fake_data",               # only in the --gibuu study
             "isotropic_one_gamma_overlay",
             "delete_one_gamma_overlay",
             "fullosc_overlay",
@@ -139,6 +164,51 @@ STUDIES = {
         nominal_output="minimal_withspline_nuwro_df.root",
         detvar_prefix="minimal_detvar_nuwro_",
         detvar_run_period_map=DETVAR_TO_NUWRO_RUN_PERIOD,   # rescale DetVar weights to the NuWro POT per group
+    ),
+    "full_pred_asimov": dict(
+        label="runs 1-5 full-prediction Asimov weighting",
+        net_weight_col="wc_net_weight_full_pred",
+        weight_config_name="full_pred",
+        data_filetype=None,                  # Asimov: PROfit uses the CV prediction as the data
+        prediction_filetypes=[
+            "nu_overlay", "nue_overlay", "nc_pi0_overlay", "ncdeltarad_overlay", "numucc_pi0_overlay",
+            "dirt_overlay", "ext",
+            "numucc_rad_corr_sim", "NC_coherent_1g_reweighted",
+        ],
+        excluded_filetypes=[
+            "data",                          # real data: no weight in the full_pred config
+            "nuwro_fake_data",
+            "gibuu_fake_data",
+            "isotropic_one_gamma_overlay",
+            "delete_one_gamma_overlay",
+            "fullosc_overlay",
+        ],
+        nominal_output="minimal_withspline_full_pred_df.root",
+        detvar_prefix=None,                  # reuses the open-data minimal_detvar_* files, see save_detvar
+        detvar_run_period_map=None,
+    ),
+    "gibuu": dict(
+        label="GiBUU fake-data weighting",
+        net_weight_col="wc_net_weight_gibuu",
+        weight_config_name="gibuu",
+        data_filetype="gibuu_fake_data",
+        prediction_filetypes=FAKE_DATA_PREDICTION_FILETYPES,
+        excluded_filetypes=[
+            "data",
+            "ext",
+            "dirt_overlay",
+            "numucc_rad_corr_sim",
+            "NC_coherent_1g_reweighted",
+            "nuwro_fake_data",
+            "isotropic_one_gamma_overlay",
+            "delete_one_gamma_overlay",
+            "fullosc_overlay",
+        ],
+        nominal_output="minimal_withspline_gibuu_df.root",
+        detvar_prefix="minimal_detvar_gibuu_",
+        detvar_run_period_map=DETVAR_TO_GIBUU_RUN_PERIOD,
+        detvar_drop_unmapped=True,           # only the run 4b/4c/4d DetVar events
+        prediction_weighted_rows_only=True,  # only the run 4b/4c/4d overlays have a GiBUU-config weight
     ),
 }
 
@@ -218,6 +288,8 @@ TRAINING_VARS = combined_training_vars
 #                                     XMLs fill the CV with both, and the GENIE knobs, whose
 #                                     weights include the tune, with non_genie_net_weight only)
 #     weightsReint + every GENIE spline-knob column (from spline_weights_df)
+#     truth_ncdeltarad_0p, truth_ncdeltarad_Np, truth_ccdeltarad and the matching
+#                                    TRUTH_NORM_KNOBS spline lists (NormNCDeltaRad0p, ...)
 # and for each DETVAR file: filetype, filetype_code, vartype, run, subrun, event,
 #     isdata/isext/isdirt, reco_category, wc_kine_reco_Enu, net_weight, genie_cv_weight,
 #     non_genie_net_weight, prob_<category>.
@@ -244,6 +316,43 @@ OUTPUT_SCALAR_COLUMNS = [
     "afro_1mu1p_Pt",
     "afro_1mu1p_Q2"
 ]
+
+# Truth-selected normalization knobs, written as spline branches of the nominal file (not in
+# spline_weights_df): weight = 1 + sigma_frac * knob on the events of the truth flag, 1 elsewhere.
+# Used by the *_ncdelta_0pNp XMLs (make_derived_xmls.py), which replace RDecBR1gamma_UBGenie (NC and
+# CC Delta -> N gamma together) by separate NC 0p / NC Np scalings (flat priors) and a CC one (50%
+# Gaussian).  0p / Np = no / at least one true primary proton above 35 MeV kinetic energy.
+#   name: (truth flag column, XML knobvals, sigma_frac)
+TRUTH_NORM_KNOBS = {
+    "NormNCDeltaRad0p": ("truth_ncdeltarad_0p", list(range(-1, 15)), 1.0),   # scale 0x to 15x
+    "NormNCDeltaRadNp": ("truth_ncdeltarad_Np", list(range(-1, 15)), 1.0),
+    "NormCCDeltaRad":   ("truth_ccdeltarad",    [-2, -1, 0, 1, 2],      0.5),
+}
+
+
+def truth_norm_knob_flag_exprs():
+    """The truth flags of TRUTH_NORM_KNOBS (False for data / EXT, which have no truth)."""
+    delta_rad = pl.col("wc_truth_NCDelta") == 1   # misnamed: NC and CC Delta radiative
+    nc_delta_rad = pl.col("wc_truth_NCDeltaRad")
+    np35 = pl.col("wc_true_num_prim_protons_35") > 0
+    return [
+        (nc_delta_rad & ~np35).fill_null(False).alias("truth_ncdeltarad_0p"),
+        (nc_delta_rad & np35).fill_null(False).alias("truth_ncdeltarad_Np"),
+        (pl.col("wc_truth_isCC") & delta_rad).fill_null(False).alias("truth_ccdeltarad"),
+    ]
+
+
+def truth_norm_knob_exprs():
+    """List columns of the TRUTH_NORM_KNOBS weights, from the truth flags."""
+    exprs = []
+    for name, (flag, knobvals, sigma_frac) in TRUTH_NORM_KNOBS.items():
+        varied = [1.0 + sigma_frac * k for k in knobvals]
+        exprs.append(pl.when(pl.col(flag))
+                     .then(pl.lit(varied, dtype=pl.List(pl.Float64)))
+                     .otherwise(pl.lit([1.0] * len(knobvals), dtype=pl.List(pl.Float64)))
+                     .alias(name))
+    return exprs
+
 
 # Batch size for the DetVar BDT inference.
 DETVAR_INFERENCE_BATCH_SIZE = 100_000
@@ -559,7 +668,12 @@ def write_withspline_root(mc_df, data_df, spline_path, output_path, net_weight_c
 
     # output columns: full spline schema, then the MC-side scalars, then the flag/weight
     mc_extra_cols = [c for c in mc_df.columns if c not in keys]
-    out_cols = list(spline_schema.names()) + ["has_spline_weights"] + mc_extra_cols + ["net_weight", NON_GENIE_NET_WEIGHT_COL]
+    knob_cols = list(TRUTH_NORM_KNOBS)
+    out_cols = (list(spline_schema.names()) + knob_cols + ["has_spline_weights"] + mc_extra_cols
+                + ["net_weight", NON_GENIE_NET_WEIGHT_COL])
+    # truth-selected normalization knobs: fixed-length lists (unit weights for data / EXT below)
+    for name, (_, knobvals, _) in TRUTH_NORM_KNOBS.items():
+        fixed_len[name] = len(knobvals)
 
     # branch kinds; integer columns that contain nulls anywhere fall through to float
     # (NaN), matching write_df_to_root / the earlier uproot-based writer.
@@ -574,6 +688,8 @@ def write_withspline_root(mc_df, data_df, spline_path, output_path, net_weight_c
         spline_nulls[c] = n > 0
     for c, dt in spline_schema.items():
         kinds[c] = _column_kind(dt, spline_nulls.get(c, False))
+    for c in knob_cols:
+        kinds[c] = "list"
     kinds["has_spline_weights"] = "bool"
     for c in mc_extra_cols:
         has_nulls = (mc_df[c].null_count() > 0) or (c in data_df.columns and data_df[c].null_count() > 0)
@@ -603,6 +719,7 @@ def write_withspline_root(mc_df, data_df, spline_path, output_path, net_weight_c
             ])
             .with_columns((pl.col("net_weight") / pl.col(GENIE_CV_WEIGHT_OUT_COL)).alias(NON_GENIE_NET_WEIGHT_COL))
             .with_columns(unit_genie_weights_where_invalid(spline_schema))
+            .with_columns(truth_norm_knob_exprs())
             .select(out_cols)
         )
         n_mc_written += batch.height
@@ -688,7 +805,7 @@ def _check_filetypes(present, study):
     missing = sorted(set(study["prediction_filetypes"]) - set(present))
     if missing:
         print(f"  WARNING: prediction filetypes {missing} are not present in all_df")
-    if study["data_filetype"] not in present:
+    if study["data_filetype"] is not None and study["data_filetype"] not in present:
         raise ValueError(f"no {study['data_filetype']} rows in all_df")
 
 
@@ -709,10 +826,22 @@ def build_minimal_df(training, study):
     merged = merged.with_columns([pl.col(p).fill_null(-1) for p in prob_cols])
 
     pred = merged.filter(pl.col("filetype").is_in(study["prediction_filetypes"]))
-    data = merged.filter(pl.col("filetype") == study["data_filetype"])
+    data = merged.filter(pl.col("filetype") == study["data_filetype"]) if study["data_filetype"] is not None \
+        else merged.filter(pl.lit(False))   # Asimov study: no data role
 
-    # generic preselection; every prediction row must carry a weight in this config
+    # generic preselection; every prediction row must carry a weight in this config, except in
+    # a study whose config weights only some run periods (GiBUU), where the rest are dropped
     pred = pred.filter(pl.col("wc_kine_reco_Enu") > 0)
+    if study.get("prediction_weighted_rows_only", False):
+        pred = pred.filter(pl.col(net_weight_col).is_not_null())
+        counts = (pred.group_by("filetype").agg(pl.len().alias("n"), pl.col(net_weight_col).sum().alias("w"))
+                  .sort("filetype").collect(engine="streaming"))
+        print(f"  prediction rows with a {net_weight_col} (the others are dropped):")
+        for row in counts.iter_rows(named=True):
+            print(f"    {row['filetype']:<20} {row['n']:>9} events, weighted {row['w']:.1f}")
+        no_rows = sorted(set(study["prediction_filetypes"]) - set(counts["filetype"].to_list()))
+        if no_rows:
+            raise ValueError(f"prediction filetypes {no_rows} have no rows with a {net_weight_col}")
     n_unweighted = pred.filter(pl.col(net_weight_col).is_null()).select(pl.len()).collect(engine="streaming").item()
     if n_unweighted:
         raise ValueError(f"{n_unweighted} prediction rows have a null {net_weight_col}; the weighting config "
@@ -725,7 +854,7 @@ def build_minimal_df(training, study):
     data = data.filter(pl.col("wc_kine_reco_Enu") > 0)
 
     combined = pl.concat([pred, data], how="vertical")
-    combined = combined.with_columns([
+    combined = combined.with_columns(truth_norm_knob_flag_exprs()).with_columns([
         _reco_category_expr().alias("reco_category"),
         genie_weights_valid_expr().alias(GENIE_WEIGHTS_VALID_COL),
         genie_cv_weight_expr().cast(pl.Float64).alias(GENIE_CV_WEIGHT_OUT_COL),
@@ -734,10 +863,12 @@ def build_minimal_df(training, study):
     # isdata flags the study's data role (real data, or the NuWro fake data in --nuwro)
     # so the same PROfit XML (isdata == 1 data section; isdata==0 && isext==0 &&
     # isdirt==0 overlays) applies to both studies.
+    truth_flags = [flag for flag, _, _ in TRUTH_NORM_KNOBS.values()]
     minimal = combined.select(OUTPUT_SCALAR_COLUMNS + [net_weight_col, GENIE_WEIGHTS_VALID_COL, GENIE_CV_WEIGHT_OUT_COL]
-                              + prob_cols).with_columns([
+                              + truth_flags + prob_cols).with_columns([
         _filetype_code_expr(),
-        (pl.col("filetype") == study["data_filetype"]).alias("isdata"),
+        ((pl.col("filetype") == study["data_filetype"]) if study["data_filetype"] is not None
+         else pl.lit(False)).alias("isdata"),
         (pl.col("filetype") == "ext").alias("isext"),
         (pl.col("filetype") == "dirt_overlay").alias("isdirt"),
         (pl.col("filetype") == "nuwro_fake_data").alias("isnuwro"),
@@ -777,7 +908,9 @@ def get_goal_pot(study):
     nrp_col, goal_col = f"normalizing_run_period_{name}", f"norm_goal_pot_{name}"
     table = (
         pl.scan_parquet(f"{intermediate_files_location}/all_df.parquet")
-        .filter(pl.col("filetype") == study["data_filetype"])
+        # the data-role rows, or in the Asimov study (no data role) the prediction rows
+        .filter(pl.col("filetype") == study["data_filetype"] if study["data_filetype"] is not None
+                else pl.col("filetype").is_in(study["prediction_filetypes"]) & pl.col(nrp_col).is_not_null())
         .group_by(nrp_col)
         .agg([pl.col(goal_col).min().alias("mn"), pl.col(goal_col).max().alias("mx")])
         .sort(nrp_col)
@@ -786,16 +919,18 @@ def get_goal_pot(study):
     goal = {}
     for row in table.iter_rows(named=True):
         nrp, mn, mx = row[nrp_col], row["mn"], row["mx"]
-        if nrp is None or mn is None or mn <= 0 or mn != mx:
+        # relative tolerance: some rows (the derived rad-corr / coherent rows) carry the goal POT
+        # through a float32, e.g. 3.152e20 vs 3.1520000660e20
+        if nrp is None or mn is None or mn <= 0 or not np.isclose(mn, mx, rtol=1e-6, atol=0):
             raise ValueError(f"inconsistent {goal_col} for normalizing run period {nrp!r}: min={mn}, max={mx}")
         goal[nrp] = float(mn)
     if not goal:
-        raise ValueError(f"no {study['data_filetype']} rows with a {nrp_col} found in all_df")
+        raise ValueError(f"no {study['data_filetype'] or 'prediction'} rows with a {nrp_col} found in all_df")
     return goal
 
 
 def print_goal_pot(goal, study):
-    print(f"  {study['data_filetype']} POT per normalizing run period:")
+    print(f"  {study['data_filetype'] or 'Asimov'} POT per normalizing run period:")
     for nrp, pot in goal.items():
         print(f"    {nrp:>4}: {pot:.4e}")
     print(f"  total POT (for the PROfit XML pot attributes): {sum(goal.values()):.4e}")
@@ -821,8 +956,9 @@ def save_nominal(training, output_dir, study):
     print(f"  {mc_df.height} MC events, {data_df.height} events written with unit spline branches ({unit_spline})")
     print(f"  preselected prediction total (before spline-fraction weighting): "
           f"{mc_df[net_weight_col].sum() + data_df.filter(pl.col('filetype') != study['data_filetype'])[net_weight_col].sum():.1f}")
-    print(f"  preselected {study['data_filetype']} total: "
-          f"{data_df.filter(pl.col('filetype') == study['data_filetype'])[net_weight_col].sum():.1f}")
+    if study["data_filetype"] is not None:
+        print(f"  preselected {study['data_filetype']} total: "
+              f"{data_df.filter(pl.col('filetype') == study['data_filetype'])[net_weight_col].sum():.1f}")
 
     print("Merging spline weights...")
     fractions = compute_spline_fractions(mc_df, spline_path)
@@ -955,10 +1091,17 @@ def write_detvar_files(detvar_outputs, output_dir, file_prefix="minimal_detvar_"
 
 
 
-def rescale_detvar_weights(detvar_minimal, run_period_map, goal):
+def rescale_detvar_weights(detvar_minimal, run_period_map, goal, drop_unmapped=False):
     """Multiply each DetVar event's weights (both CV-group weight columns) by (goal POT of
     its mapped group) / (the DetVar configs' goal POT of its own group, the same in both
-    configs), see DETVAR_TO_NUWRO_RUN_PERIOD."""
+    configs), see DETVAR_TO_NUWRO_RUN_PERIOD.  With drop_unmapped, DetVar events of run
+    periods missing from run_period_map are dropped (CV and variations alike) instead of
+    raising, see DETVAR_TO_GIBUU_RUN_PERIOD."""
+    if drop_unmapped:
+        dropped = detvar_minimal.filter(~pl.col("detailed_run_period").is_in(list(run_period_map)))
+        print(f"  dropping {dropped.height} DetVar events of run periods "
+              f"{sorted(dropped['detailed_run_period'].unique().to_list())} (not in this study)")
+        detvar_minimal = detvar_minimal.filter(pl.col("detailed_run_period").is_in(list(run_period_map)))
     present = detvar_minimal["detailed_run_period"].unique().to_list()
     unmapped = sorted(p for p in present if p not in run_period_map)
     if unmapped:
@@ -1003,6 +1146,10 @@ def rescale_detvar_weights(detvar_minimal, run_period_map, goal):
 
 
 def save_detvar(training, output_dir, study):
+    if study["detvar_prefix"] is None:
+        print(f"No DetVar files for this study ({study['label']}): its XML uses the open-data "
+              f"minimal_detvar_* files, whose weights already target the expected full-dataset POT.")
+        return
     run_period_map = study["detvar_run_period_map"]
     if run_period_map is None:
         detvar_minimal = score_detvar_df(training)
@@ -1010,7 +1157,8 @@ def save_detvar(training, output_dir, study):
         detvar_minimal = score_detvar_df(training, extra_cols=["detailed_run_period", *DETVAR_GOAL_POT_COLS.values()])
         goal = get_goal_pot(study)
         print_goal_pot(goal, study)
-        detvar_minimal = rescale_detvar_weights(detvar_minimal, run_period_map, goal)
+        detvar_minimal = rescale_detvar_weights(detvar_minimal, run_period_map, goal,
+                                                drop_unmapped=study.get("detvar_drop_unmapped", False))
     write_detvar_files(split_detvar_by_cv_group(detvar_minimal), output_dir, file_prefix=study["detvar_prefix"])
 
 
@@ -1022,13 +1170,23 @@ def main():
                         help=f"training_outputs/<name> to read predictions + BDT from (default: {DEFAULT_TRAINING})")
     parser.add_argument("--output-dir", default=intermediate_files_location,
                         help="directory to write the ROOT files into (default: intermediate_files_location)")
-    parser.add_argument("--nuwro", action="store_true",
-                        help="NuWro fake-data study: NuWro-POT weighting, NuWro fake data as the data role "
-                             "(isdata == 1), DetVar weights rescaled to the NuWro POT; writes the *_nuwro_* files")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--nuwro", action="store_true",
+                       help="NuWro fake-data study: NuWro-POT weighting, NuWro fake data as the data role "
+                            "(isdata == 1), DetVar weights rescaled to the NuWro POT; writes the *_nuwro_* files")
+    which.add_argument("--gibuu", action="store_true",
+                       help="GiBUU fake-data study: GiBUU-POT weighting of the run 4b/4c/4d overlays, GiBUU fake "
+                            "data as the data role (isdata == 1), run 4b/4c/4d DetVar rescaled to the GiBUU POT; "
+                            "writes the *_gibuu_* files")
+    which.add_argument("--full-pred-asimov", action="store_true",
+                       help="runs 1-5 full-prediction Asimov study: full_pred weighting (expected full-dataset POT), "
+                            "full open-data prediction, no data role; writes minimal_withspline_full_pred_df.root "
+                            "and reuses the open-data DetVar files")
     parser.add_argument("--no-splines", action="store_true", help="skip the nominal MC+data spline ROOT file")
     parser.add_argument("--no-detvar", action="store_true", help="skip the per-vartype detvar ROOT files")
     args = parser.parse_args()
-    study = STUDIES["nuwro" if args.nuwro else "open_data"]
+    study = STUDIES["nuwro" if args.nuwro else "gibuu" if args.gibuu
+                    else "full_pred_asimov" if args.full_pred_asimov else "open_data"]
     print(f"Study: {study['label']} ({study['net_weight_col']}, data role = {study['data_filetype']})")
 
     start = time.time()

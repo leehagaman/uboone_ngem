@@ -192,9 +192,10 @@ def create_rw_frac_cov_matrices(mc_pred_df, var, bins, weights_df=None, net_weig
         if isinstance(derived_counts, pl.LazyFrame):
             derived_counts = derived_counts.collect()
         for row in derived_counts.iter_rows(named=True):
-            print(f"WARNING: {row['count']} events with filetype='{row['filetype']}' are present in mc_pred_df. "
-                  "These events have no flux, cross-section, or re-interaction systematics available,"
-                  " so they are assigned unit weights for all reweightable systematics.")
+            print(f"NOTE: {row['count']} events with filetype='{row['filetype']}' are present in mc_pred_df. "
+                  "Their flux universes are borrowed from true-E_nu-matched numu nu_overlay events "
+                  "(flux_weight_donor_matching.py); their GENIE and re-interaction universes are unit weights, "
+                  "and their cross-section uncertainty is the separate 100% normalization 'NormNCCoh1g'.")
 
     # Filter mc_pred_df to events present in weights, fetching only key columns from weights
     # so no List[Float32] universe columns are loaded yet.
@@ -206,7 +207,8 @@ def create_rw_frac_cov_matrices(mc_pred_df, var, bins, weights_df=None, net_weig
             f"(postprocessing.GENIE_CV_WEIGHT_COL), not wc_weight_cv -- keep '{GENIE_CV_WEIGHT_COL}' in any "
             f"column subset you select before calling get_rw_sys_frac_cov_matrices (and recreate the dataframes "
             f"with create_df.py --create_file_dfs if all_df predates that change).")
-    pred_vars = list(dict.fromkeys(join_keys + [net_weight_var, GENIE_CV_WEIGHT_COL, var]))
+    pred_vars = list(dict.fromkeys(join_keys + [net_weight_var, GENIE_CV_WEIGHT_COL, var]
+                                   + (["filetype"] if "filetype" in col_names else [])))
     weights_parquet_path = f"{intermediate_files_location}/presel_weights_df.parquet"
 
     print("filtering mc_pred_df to events present in weights...")
@@ -386,6 +388,22 @@ def create_rw_frac_cov_matrices(mc_pred_df, var, bins, weights_df=None, net_weig
         denom = np.outer(cv_hist, cv_hist)
         rw_sys_frac_cov_dic[unisim_type] = np.nan_to_num(np.divide(unisim_cov, denom, out=np.zeros_like(unisim_cov), where=(denom != 0)), nan=0, posinf=0, neginf=0)
 
+    # 100% Gaussian, fully correlated normalization uncertainties on the NC coherent 1g
+    # prediction and on the numuCC radiative-correction simulation (PROfit: the NormNCCoh1g
+    # and NormNumuCCRadCorr spline knobs, see create_rw_syst_df.py).  A +1 sigma shift
+    # doubles that sample's histogram d, so the covariance is outer(d, d).
+    denom = np.outer(cv_hist, cv_hist)
+    for norm_knob_name, norm_filetype in [("NormNCCoh1g", "NC_coherent_1g_reweighted"),
+                                          ("NormNumuCCRadCorr", "numucc_rad_corr_sim")]:
+        if "filetype" in base_merged.columns:
+            is_sample = (base_merged.get_column("filetype") == norm_filetype).to_numpy()
+            sample_hist = np.histogram(pred_vals[is_sample], weights=normal_weights[is_sample], bins=bins)[0]
+        else:
+            print(f"WARNING: no filetype column in mc_pred_df, so the {norm_knob_name} normalization uncertainty is zero")
+            sample_hist = np.zeros(len(bins) - 1)
+        rw_sys_frac_cov_dic[norm_knob_name] = np.nan_to_num(
+            np.divide(np.outer(sample_hist, sample_hist), denom, out=np.zeros_like(denom), where=(denom != 0)), nan=0, posinf=0, neginf=0)
+
     print("done getting reweightable systematic covariance matrices")
 
     return rw_sys_frac_cov_dic
@@ -536,6 +554,14 @@ def _key_hash_detvar(sel, var, bins, use_detvar_bootstrapping, num_bootstrap_rou
     h.update(bins_arr.tobytes())
     return h.hexdigest()
 
+def _save_cache_atomically(cache_path, **arrays):
+    """Write a covariance cache file under a temporary name, then rename it into place, so another
+    process (several notebooks / plot scripts share the cache) never reads a half-written file."""
+    tmp_path = f"{cache_path[:-len('.npz')]}.tmp{os.getpid()}.npz"
+    np.savez_compressed(tmp_path, **arrays)
+    os.replace(tmp_path, cache_path)
+
+
 def get_rw_sys_frac_cov_matrices(mc_pred_df, selname, var, bins, dont_load_rw_from_systematic_cache=False, weights_df=None, net_weight_var="wc_net_weight_open_data",
                                  require_all_events=False):
 
@@ -552,7 +578,7 @@ def get_rw_sys_frac_cov_matrices(mc_pred_df, selname, var, bins, dont_load_rw_fr
 
     key_h = _key_hash(selname, var, bins)
     cache_path = f"{covariance_cache_location}/cov_{key_h}.npz"
-    np.savez_compressed(cache_path, rw_sys_frac_cov_dic=rw_sys_frac_cov_dic)
+    _save_cache_atomically(cache_path, rw_sys_frac_cov_dic=rw_sys_frac_cov_dic)
 
     return rw_sys_frac_cov_dic
 
@@ -572,6 +598,6 @@ def get_detvar_sys_frac_cov_matrices(detvar_df, selname, var, bins, dont_load_de
 
     key_h = _key_hash_detvar(selname, var, bins, use_detvar_bootstrapping, num_bootstrap_rounds_detvar, num_bootstrap_samples_detvar)
     cache_path = f"{covariance_cache_location}/detvar_cov_{key_h}.npz"
-    np.savez_compressed(cache_path, detvar_sys_frac_cov_dic=detvar_sys_frac_cov_dic)
+    _save_cache_atomically(cache_path, detvar_sys_frac_cov_dic=detvar_sys_frac_cov_dic)
 
     return detvar_sys_frac_cov_dic

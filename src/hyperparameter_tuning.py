@@ -75,6 +75,9 @@ def parse_args():
                              "hyperparameters right after the XGBoost defaults")
     parser.add_argument("--allow_setup_mismatch", action="store_true",
                         help="Allow resuming a study whose input file / variables / settings differ from this run")
+    parser.add_argument("--export_best_params", action="store_true",
+                        help="Only write <study_name>_best_params.json from the existing study's database and exit "
+                             "(e.g. after stopping a study early); no data is loaded")
     args = parser.parse_args()
     args.weight_mode = "normalized" if args.weighted else "unit"
     return args
@@ -146,11 +149,13 @@ def make_objective(args, dtrain, dval, num_categories, y_val, w_phys_val, prior_
             "learning_rate": learning_rate,
             # ranges widened 2026-10-26: the best hp_2026_10_25 trials were at the edges of the old ranges
             # (max_depth 2-10, colsample_bytree 0.5-1, min_child_weight 0.1-1e3, reg_lambda 1e-3-100, reg_alpha 1e-4-10)
-            "max_depth": trial.suggest_int("max_depth", 2, 14),
+            # widened again 2026-11-26: the best hp_2026_11_23 trial had max_depth 14 (old max) and reg_lambda 874
+            # (old max 1e3); now max_depth 2-20, reg_lambda 1e-3-1e4
+            "max_depth": trial.suggest_int("max_depth", 2, 20),
             "subsample": trial.suggest_float("subsample", 0.5, 1.0),
             "colsample_bytree": trial.suggest_float("colsample_bytree", 0.2, 1.0),
             "min_child_weight": trial.suggest_float("min_child_weight", 0.1, 1e4, log=True),
-            "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 1e3, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 1e4, log=True),
             "reg_alpha": trial.suggest_float("reg_alpha", 1e-4, 1e3, log=True),
         }
 
@@ -204,8 +209,43 @@ def setup_fingerprint(args, training_vars, data):
     }
 
 
+def write_best_params(study, output_dir):
+    """Write <study_name>_best_params.json (read by train.py --params_json) for the best completed trial."""
+    best = study.best_trial
+    setup = study.user_attrs["setup"]
+    best_params = {
+        "study_name": study.study_name,
+        "trial_number": best.number,
+        "weight_mode": setup["weight_mode"],
+        "xgb_params": {**best.params, "learning_rate": best.user_attrs["learning_rate"]},
+        "best_iteration": best.user_attrs["best_iteration"],
+        "val_logloss": best.value,
+        "val_physics_weighted_logloss_raw": best.user_attrs["val_physics_weighted_logloss_raw"],
+        "val_physics_weighted_logloss": best.user_attrs["val_physics_weighted_logloss"],
+        "setup": setup,
+    }
+    best_params_path = output_dir / f"{study.study_name}_best_params.json"
+    with open(best_params_path, "w") as f:
+        json.dump(best_params, f, indent=2)
+    print(f"Saved best params to: {best_params_path}")
+
+
 if __name__ == "__main__":
     args = parse_args()
+
+    if args.export_best_params:
+        if args.study_name is None:
+            raise ValueError("--export_best_params needs --study_name")
+        output_dir = project_root / "hyperparameter_tuning_outputs"
+        db_path = Path(args.db_path) if args.db_path else output_dir / f"{args.study_name}.db"
+        if not db_path.exists():
+            raise FileNotFoundError(db_path)
+        study = optuna.load_study(study_name=args.study_name, storage=f"sqlite:///{db_path.resolve()}")
+        n_complete = len([t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE])
+        print(f"study {args.study_name}: {n_complete} complete trials of {len(study.trials)}; "
+              f"best trial {study.best_trial.number}, validation log-loss {study.best_value:.6f}")
+        write_best_params(study, output_dir)
+        raise SystemExit(0)
 
     training_vars = get_training_vars(args.training_vars)
     signal_category_labels, _ = get_signal_categories(args.signal_categories)
@@ -298,20 +338,5 @@ if __name__ == "__main__":
     for k, v in best.params.items():
         print(f"  {k}: {v}")
 
-    # train.py --params_json reads this
-    best_params = {
-        "study_name": args.study_name,
-        "trial_number": best.number,
-        "weight_mode": args.weight_mode,
-        "xgb_params": {**best.params, "learning_rate": best.user_attrs["learning_rate"]},
-        "best_iteration": best.user_attrs["best_iteration"],
-        "val_logloss": best.value,
-        "val_physics_weighted_logloss_raw": best.user_attrs["val_physics_weighted_logloss_raw"],
-        "val_physics_weighted_logloss": best.user_attrs["val_physics_weighted_logloss"],
-        "setup": fingerprint,
-    }
-    best_params_path = output_dir / f"{args.study_name}_best_params.json"
-    with open(best_params_path, "w") as f:
-        json.dump(best_params, f, indent=2)
-    print(f"Saved best params to: {best_params_path}")
+    write_best_params(study, output_dir)
     print(f"View the study with: optuna-dashboard sqlite:///{db_path.resolve()}")

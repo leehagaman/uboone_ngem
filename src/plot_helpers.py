@@ -9,7 +9,7 @@ import matplotlib.gridspec as gridspec
 from .signal_categories import *
 from .systematics import get_rw_sys_frac_cov_matrices, get_detvar_sys_frac_cov_matrices, get_data_stat_cov, get_pred_stat_cov
 from .systematics import get_significance, get_significance_from_p_value, chi2_decomposition
-from .df_helpers import get_vals, detvar_weight_col, DETVAR_WEIGHT_COL, DETVAR_MATCH_KEYS
+from .df_helpers import get_vals, detvar_weight_col, collect_detvar_columns, DETVAR_WEIGHT_COL, DETVAR_MATCH_KEYS
 from .file_locations import intermediate_files_location
 
 
@@ -652,6 +652,7 @@ def make_histogram_plot(
         legend_ncol=2,
         legend_loc='upper right',
         vertical_lines=None,  # x positions of dashed black guide lines (e.g. a BDT cut), drawn on the main and ratio panels
+        xtick_labels=None,  # one label per bin, drawn (rotated) at the bin centers on the bottom panel, for categorical x axes
         ylim=None,
         yticks=None,
 
@@ -662,6 +663,7 @@ def make_histogram_plot(
         require_all_rw_events=False,  # raise SuspectedPolarsCorruption if any prediction event lacks weights
         use_detvar_systematics=False, detvar_df=None,
         use_detvar_bootstrapping=True, num_bootstrap_rounds_detvar=None, num_bootstrap_samples_detvar=None,  # None = exact analytic bootstrap limit
+        detvar_sys_frac_cov_dic_override=None,  # {name: fractional MC covariance} used instead of computing the DetVar covariances (e.g. a decorrelated Recomb2); detvar_df is still used for the variation panels
         return_p_value_info=False,
 
         # optional detector variation histogram plot
@@ -699,6 +701,11 @@ def make_histogram_plot(
         raise ValueError("include_sys_breakdown_panels requires use_rw_systematics and use_detvar_systematics to be True")
     if include_detvar_variation_panels and not use_detvar_systematics:
         raise ValueError("include_detvar_variation_panels requires use_detvar_systematics to be True")
+
+    if isinstance(detvar_df, pl.LazyFrame):
+        # the DetVar code below needs an eager df; collect only the columns it uses (reading the whole
+        # DetVar file would take ~160 GB)
+        detvar_df = collect_detvar_columns(detvar_df, var)
 
     if pred_and_data_sel_df is not None:
         pred_sel_df = pred_and_data_sel_df.filter(pl.col("filetype") != "data")
@@ -939,12 +946,15 @@ def make_histogram_plot(
             if detvar_df is None:
                 raise ValueError("detvar_df must be provided if use_detvar_systematics is True")
 
-            detvar_sys_frac_cov_dic = get_detvar_sys_frac_cov_matrices(
-                detvar_df, selname, var, bins, 
-                dont_load_detvar_from_systematic_cache=dont_load_detvar_from_systematic_cache, 
-                use_detvar_bootstrapping=use_detvar_bootstrapping, num_bootstrap_rounds_detvar=num_bootstrap_rounds_detvar, 
-                num_bootstrap_samples_detvar=num_bootstrap_samples_detvar,
-            )
+            if detvar_sys_frac_cov_dic_override is not None:
+                detvar_sys_frac_cov_dic = detvar_sys_frac_cov_dic_override
+            else:
+                detvar_sys_frac_cov_dic = get_detvar_sys_frac_cov_matrices(
+                    detvar_df, selname, var, bins,
+                    dont_load_detvar_from_systematic_cache=dont_load_detvar_from_systematic_cache,
+                    use_detvar_bootstrapping=use_detvar_bootstrapping, num_bootstrap_rounds_detvar=num_bootstrap_rounds_detvar,
+                    num_bootstrap_samples_detvar=num_bootstrap_samples_detvar,
+                )
             combined_detvar_sys_frac_cov_mc = np.zeros((len(bins)-1, len(bins)-1))
             for detvar_sys_frac_cov_name, detvar_sys_frac_cov in detvar_sys_frac_cov_dic.items():
                 combined_detvar_sys_frac_cov_mc += detvar_sys_frac_cov
@@ -1218,6 +1228,14 @@ def make_histogram_plot(
             widen_spacer_for_xlabel(fig, breakdown_gs, spacer_row=1, upper_ax=ax_sys_breakdown, upper_row=0, lower_ax=ax_detvar_breakdown,
                                     min_gap_px=60)  # leave room for the lower panel's title
 
+    if xtick_labels is not None:
+        tick_centers = display_bin_centers[:len(xtick_labels)]
+        label_ax = ax2 if include_ratio else ax1
+        for ax in ([ax1, ax2] if include_ratio else [ax1]):
+            ax.set_xticks(tick_centers, xtick_labels if ax is label_ax else [""] * len(xtick_labels))
+            ax.tick_params(axis="x", which="minor", bottom=False)
+        label_ax.tick_params(axis="x", labelrotation=90, labelsize=8)
+
     if vertical_lines is not None:
         for x_line in vertical_lines:
             ax1.axvline(x_line, color="k", ls="--", lw=1)
@@ -1225,8 +1243,10 @@ def make_histogram_plot(
                 ax2.axvline(x_line, color="k", ls="--", lw=1)
 
     if savename is not None:
-        plt.savefig(f"../plots/{savename}.pdf")
-        plt.savefig(f"../plots/{savename}.png")
+        # rotated categorical tick labels can extend below the figure, so those plots are saved with a tight bbox
+        bbox = "tight" if xtick_labels is not None else None
+        plt.savefig(f"../plots/{savename}.pdf", bbox_inches=bbox)
+        plt.savefig(f"../plots/{savename}.png", bbox_inches=bbox)
 
     if show: plt.show()
 

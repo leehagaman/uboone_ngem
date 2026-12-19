@@ -14,12 +14,14 @@ from signal_categories import filetype_category_queries, filetype_category_label
 from signal_categories import erin_category_queries, erin_category_labels
 
 from file_locations import intermediate_files_location
+from pot_and_trigger_numbers import expected_full_dataset_data_POT_by_detailed_period
 
 from pi0_dalitz_reweighting import get_dalitz_rest_frame_observables
 
 from afro_1mu1p_selection import REQUIRED_RECO_SELECTION_COLUMNS, REQUIRED_TRUE_1MU1P_COLUMNS
 from afro_1mu1p_selection import STV_COLUMN_NAMES, TRUE_STV_COLUMN_NAMES
 from afro_1mu1p_selection import evaluate_reco_event as evaluate_afro_1mu1p_reco_event
+from afro_1mu1p_selection import passes_wc_cuts as passes_afro_1mu1p_wc_cuts
 from afro_1mu1p_selection import evaluate_true_1mu1p_kinematics as evaluate_afro_true_1mu1p_kinematics
 from afro_1mu1p_selection import stv_columns_from_vectors
 
@@ -122,12 +124,29 @@ def _orthogonalization_masks():
     masks["ext"] = is_filetype("ext")
     masks["nuwro"] = is_filetype("nuwro_fake_data")
     masks["gibuu"] = is_filetype("gibuu_fake_data")
-    masks["del1g"] = is_filetype("delete_one_gamma_overlay")
+    # del1g minus its nueCC events (in or out of FV): the sample is used for the 1gamma
+    # NC / numuCC BDT training classes, and a nueCC event with one photon deleted is an
+    # electron + photon event that belongs in neither those classes nor any prediction
+    masks["del1g"] = is_filetype("delete_one_gamma_overlay") & ~(is_cc & is_nue)
     masks["iso1g"] = is_filetype("isotropic_one_gamma_overlay")
     masks["fullosc"] = is_filetype("fullosc_overlay")
     masks["rad_corr_sim"] = is_filetype("numucc_rad_corr_sim")
     masks["data"] = is_filetype("data")
     return masks
+
+
+def orthogonalization_combined_mask():
+    """The union of all _orthogonalization_masks: the rows do_orthogonalization_and_POT_weighting keeps.
+    Every mask uses only raw ntuple columns, so it can also be applied when the per-file dfs are read."""
+    masks = _orthogonalization_masks()
+    return (
+        masks["ncdeltarad_overlay_true_nc_delta_rad"] | masks["nu_overlay_true_nc_delta_rad"]
+        | masks["nc_pi0_overlay_true_nc_1pi0"] | masks["nu_overlay_true_nc_1pi0"]
+        | masks["numucc_pi0_overlay_true_numucc_pi0"] | masks["nu_overlay_true_numucc_pi0"]
+        | masks["nue_overlay_true_nue_cc"] | masks["nu_overlay_true_nue_cc"]
+        | masks["nu_overlay_other"]
+        | masks["dirt"] | masks["ext"] | masks["nuwro"] | masks["gibuu"] | masks["del1g"] | masks["iso1g"] | masks["fullosc"] | masks["rad_corr_sim"] | masks["data"]
+    )
 
 
 # Filetypes whose base (cv*spline) weight is forced to 1.0: real data, cosmic
@@ -187,14 +206,16 @@ def report_cv_weight_source_mismatch(df, tol=0.05):
         & pl.col(GENIE_CV_WEIGHT_COL).is_finite() & (pl.col(GENIE_CV_WEIGHT_COL) > 0)
         & ~pl.col("filetype").is_in(list(UNIT_BASE_WEIGHT_FILETYPES))
     )
+    # lazy, so only the columns used here are filtered (an eager filter copies every column)
     rep = (
-        df.filter(valid)
+        df.lazy().filter(valid)
         .group_by("filetype")
         .agg([
             pl.len().alias("n_valid"),
             (((pl.col(GENIE_CV_WEIGHT_COL) / pl.col(WC_CV_WEIGHT_COL)) - 1).abs() > tol).mean().alias("frac_mismatch"),
         ])
         .sort("filetype")
+        .collect()
     )
     print(f"  CV weight source check ({GENIE_CV_WEIGHT_COL} vs {WC_CV_WEIGHT_COL}, |ratio-1| > {tol:.0%}):")
     for row in rep.iter_rows(named=True):
@@ -349,7 +370,11 @@ def _add_config_weight_columns(df, pot_dic, masks, config):
         valid_row = valid_row & ~pl.col("filetype").is_in(list(exclude_filetypes))
 
     # validate denominator on the rows that should have a weight
-    check_df = df.filter(valid_row)
+    # lazy with only the columns needed here: an eager filter copies every column, which the
+    # ~25M-row DetVar df cannot afford
+    check_df = (df.lazy().filter(valid_row)
+                .select(list(dict.fromkeys([eventtype_pot_col, goal_col, "filetype", "detailed_run_period", nrp_col])))
+                .collect())
     if check_df[eventtype_pot_col].is_null().any() or (check_df[eventtype_pot_col] == 0).any():
         num_null = check_df[eventtype_pot_col].is_null().sum()
         num_zero = (check_df[eventtype_pot_col] == 0).sum()
@@ -386,7 +411,7 @@ def _add_config_weight_columns(df, pot_dic, masks, config):
     )
     df = df.with_columns(weight_expr.alias(weight_col))
 
-    weight_check_df = df.filter(valid_row)
+    weight_check_df = df.lazy().filter(valid_row).select(weight_col).collect()
     if weight_check_df[weight_col].is_null().any() or weight_check_df[weight_col].is_nan().any() or weight_check_df[weight_col].is_infinite().any():
         num_null = weight_check_df[weight_col].is_null().sum()
         num_nan = weight_check_df[weight_col].is_nan().sum()
@@ -436,16 +461,13 @@ def do_orthogonalization_and_POT_weighting(df, pot_dic, weight_configs):
 
     # ── Orthogonalization: keep only the events we want (config-independent) ──
     print("applying combined (orthogonalization) mask...")
-    combined_mask = (
-        masks["ncdeltarad_overlay_true_nc_delta_rad"] | masks["nu_overlay_true_nc_delta_rad"]
-        | masks["nc_pi0_overlay_true_nc_1pi0"] | masks["nu_overlay_true_nc_1pi0"]
-        | masks["numucc_pi0_overlay_true_numucc_pi0"] | masks["nu_overlay_true_numucc_pi0"]
-        | masks["nue_overlay_true_nue_cc"] | masks["nu_overlay_true_nue_cc"]
-        | masks["nu_overlay_other"]
-        | masks["dirt"] | masks["ext"] | masks["nuwro"] | masks["gibuu"] | masks["del1g"] | masks["iso1g"] | masks["fullosc"] | masks["rad_corr_sim"] | masks["data"]
-    )
-    df = df.filter(combined_mask)
-    gc.collect()
+    combined_mask = orthogonalization_combined_mask()
+    # a filter copies every column, so skip it when every row passes (create_detvar_df applies
+    # the mask while reading, and a second full copy of the DetVar df does not fit in memory)
+    n_keep = df.select(combined_mask.sum()).item()
+    if n_keep < original_length:
+        df = df.filter(combined_mask)
+        gc.collect()
 
     # ── Base weight: cv*spline (Pandora weightTune*weightSpline, see GENIE_CV_WEIGHT_COL),
     #    forced to 1.0 for data/ext/nuwro/gibuu and invalid ──
@@ -603,7 +625,8 @@ def apply_rootino_correction(df, pot_dic, weight_configs):
         df = df.with_columns(pl.col(weight_col).alias(pre_col))
 
         new_weight = (
-            pl.when(is_rootino & in_runs_1_3).then(pl.lit(0.0))
+            pl.when(pl.col(weight_col).is_null()).then(pl.col(weight_col)) # excluded from this config: stays null, not 0
+            .when(is_rootino & in_runs_1_3).then(pl.lit(0.0))
             .when(is_rootino & in_runs_4_5).then(pl.col(weight_col) * scale)
             .otherwise(pl.col(weight_col))
         )
@@ -674,6 +697,7 @@ def do_wc_postprocessing(df):
             proton_nums_35_MeV.append(np.nan)
             proton_nums_40_MeV.append(np.nan)
             proton_nums_45_MeV.append(np.nan)
+            proton_nums_50_MeV.append(np.nan)
             other_track_nums_5_MeV.append(np.nan)
             other_track_nums_10_MeV.append(np.nan)
             other_track_nums_15_MeV.append(np.nan)
@@ -904,6 +928,7 @@ def do_wc_postprocessing(df):
                         max_z_momentum = truth_startMomentum_list[j][2]
                         max_pi0_costheta = max_z_momentum / max_tot_momentum
                         max_pi0_phi = np.arctan2(truth_startMomentum_list[j][1], truth_startMomentum_list[j][0]) * 180. / np.pi
+                        max_pi0_opening_angle = -1. # reset, so a new leading pi0 without exactly two saved daughters doesn't keep the previous pi0's angle
 
                         pi0_daughter_indices = []
                         for k in range(num_particles):
@@ -1124,14 +1149,17 @@ def do_wc_postprocessing(df):
     reco_nu_vtx_z = df["wc_reco_nuvtxZ"].to_numpy()
     for i in tqdm(range(df.shape[0]), desc="Adding WC shower position and angle variables", mininterval=10):
 
-        nu_distances_to_boundary.append(np.min([
-            abs(reco_nu_vtx_x[i] - (-1.)),
-            abs(reco_nu_vtx_x[i] - (254.3)),
-            abs(reco_nu_vtx_y[i] - (-115.)),
-            abs(reco_nu_vtx_y[i] - (117.)),
-            abs(reco_nu_vtx_z[i] - (0.6)),
-            abs(reco_nu_vtx_z[i] - (1036.4))
-        ]))
+        if reco_nu_vtx_x[i] == -1 and reco_nu_vtx_y[i] == -1 and reco_nu_vtx_z[i] == -1: # WC's no-vertex default, which would sit 0 cm from the x=-1 wall
+            nu_distances_to_boundary.append(np.nan)
+        else:
+            nu_distances_to_boundary.append(np.min([
+                abs(reco_nu_vtx_x[i] - (-1.)),
+                abs(reco_nu_vtx_x[i] - (254.3)),
+                abs(reco_nu_vtx_y[i] - (-115.)),
+                abs(reco_nu_vtx_y[i] - (117.)),
+                abs(reco_nu_vtx_z[i] - (0.6)),
+                abs(reco_nu_vtx_z[i] - (1036.4))
+            ]))
 
         if isinstance(reco_shower_momentum[i], float) and np.isnan(reco_shower_momentum[i]):
             shower_thetas.append(np.nan)
@@ -1144,7 +1172,7 @@ def do_wc_postprocessing(df):
         reco_shower_momentum_1 = reco_shower_momentum[i][1]
         reco_shower_momentum_2 = reco_shower_momentum[i][2]
         reco_shower_momentum_3 = reco_shower_momentum[i][3]
-        if reco_shower_momentum_3 > 0:
+        if reco_shower_momentum_3 > 0 and np.all(np.isfinite(reco_shower_momentum[i][:3])): # WC's no-shower default is [-1, -1, -1, -1]
             reco_shower_momentum_perp = np.sqrt(reco_shower_momentum_0 * reco_shower_momentum_0 + reco_shower_momentum_1 * reco_shower_momentum_1)
             shower_thetas.append(np.arctan2(reco_shower_momentum_perp, reco_shower_momentum_2) * 180. / np.pi)
             shower_phis.append(np.arctan2(reco_shower_momentum_1, reco_shower_momentum_0) * 180. / np.pi)
@@ -1195,20 +1223,21 @@ def do_wc_postprocessing(df):
                 min_backwards_projected_dist = min(min_backwards_projected_dist, (reco_shw_vtx_z[i] - (1036.4)) / shower_unit_vector_3d[2])
 
             backwards_projected_dists.append(min_backwards_projected_dist)
-            
-        else:
+
+            distances_to_boundary.append(np.min([
+                abs(reco_shw_vtx_x[i] - (-1.)),
+                abs(reco_shw_vtx_x[i] - (254.3)),
+                abs(reco_shw_vtx_y[i] - (-115.)),
+                abs(reco_shw_vtx_y[i] - (117.)),
+                abs(reco_shw_vtx_z[i] - (0.6)),
+                abs(reco_shw_vtx_z[i] - (1036.4))
+            ]))
+
+        else: # no reco shower: its vertex is the (-1, -1, -1) default, which would give a distance of 0
             shower_thetas.append(np.nan)
             shower_phis.append(np.nan)
             backwards_projected_dists.append(np.nan)
-            
-        distances_to_boundary.append(np.min([
-            abs(reco_shw_vtx_x[i] - (-1.)),
-            abs(reco_shw_vtx_x[i] - (254.3)),
-            abs(reco_shw_vtx_y[i] - (-115.)),
-            abs(reco_shw_vtx_y[i] - (117.)),
-            abs(reco_shw_vtx_z[i] - (0.6)),
-            abs(reco_shw_vtx_z[i] - (1036.4))
-        ]))
+            distances_to_boundary.append(np.nan)
     df["wc_reco_shower_theta"] = shower_thetas
     df["wc_reco_shower_phi"] = shower_phis
     df["wc_reco_distance_to_boundary"] = distances_to_boundary
@@ -1316,13 +1345,16 @@ def do_wc_postprocessing(df):
     #
     # wc_2shw_pca_vtx_x/y/z — midpoint of closest approach between the two axes.
     #
-    # Fills NaN when spacepoint columns are missing, < 2 showers exist, or a
-    # shower has < 3 spacepoints.
+    # Fills NaN when < 2 showers exist or a shower has < 3 spacepoints.  Raises if the
+    # spacepoint columns are missing (they used to be silently skipped, which left
+    # every wc_2shw_pca_* value NaN because the cluster-id branch was never loaded).
     # -----------------------------------------
-    _has_sp = (
-        "wc_Trecchargeblob_spacepoints_real_cluster_id" in df.columns
-        and "wc_Trecchargeblob_spacepoints_x" in df.columns
-    )
+    _missing_sp = [c for c in ("wc_Trecchargeblob_spacepoints_real_cluster_id", "wc_Trecchargeblob_spacepoints_x",
+                               "wc_Trecchargeblob_spacepoints_y", "wc_Trecchargeblob_spacepoints_z")
+                   if c not in df.columns]
+    if _missing_sp:
+        raise ValueError(f"WC two-shower PCA needs the spacepoint columns {_missing_sp} "
+                         "(see wc_T_spacepoints_vars)")
 
     _pca_cols = {}
     for k in (0, 1):
@@ -1332,98 +1364,92 @@ def do_wc_postprocessing(df):
     wc_2shw_pca_vtx_ys = []
     wc_2shw_pca_vtx_zs = []
 
-    if _has_sp:
-        _sp_cid  = df["wc_Trecchargeblob_spacepoints_real_cluster_id"].to_numpy()
-        _sp_x    = df["wc_Trecchargeblob_spacepoints_x"].to_numpy()
-        _sp_y    = df["wc_Trecchargeblob_spacepoints_y"].to_numpy()
-        _sp_z    = df["wc_Trecchargeblob_spacepoints_z"].to_numpy()
-        _reco_id = df["wc_reco_id"].to_numpy()
+    _sp_cid  = df["wc_Trecchargeblob_spacepoints_real_cluster_id"].to_numpy()
+    _sp_x    = df["wc_Trecchargeblob_spacepoints_x"].to_numpy()
+    _sp_y    = df["wc_Trecchargeblob_spacepoints_y"].to_numpy()
+    _sp_z    = df["wc_Trecchargeblob_spacepoints_z"].to_numpy()
+    _reco_id = df["wc_reco_id"].to_numpy()
 
-        def _pca_primary_axis(pts):
-            centroid = pts.mean(axis=0)
-            _, _, Vt = np.linalg.svd(pts - centroid, full_matrices=False)
-            return centroid, Vt[0]
+    def _pca_primary_axis(pts):
+        centroid = pts.mean(axis=0)
+        _, _, Vt = np.linalg.svd(pts - centroid, full_matrices=False)
+        return centroid, Vt[0]
 
-        def _append_pca_nan():
+    def _append_pca_nan():
+        wc_2shw_pca_vtx_xs.append(np.nan)
+        wc_2shw_pca_vtx_ys.append(np.nan)
+        wc_2shw_pca_vtx_zs.append(np.nan)
+        for lst in _pca_cols.values():
+            lst.append(np.nan)
+
+    for i in tqdm(range(df.shape[0]), desc="Computing WC two-shower PCA vertex", mininterval=10):
+        pdg_arr = reco_pdg[i]
+        if isinstance(pdg_arr, float) or not hasattr(pdg_arr, '__getitem__'):
+            _append_pca_nan(); continue
+        sh_idx = [j for j in range(len(pdg_arr)) if pdg_arr[j] == 11]
+        if len(sh_idx) < 2:
+            _append_pca_nan(); continue
+        sh_idx.sort(key=lambda j: reco_startMomentum[i][j][3], reverse=True)
+        j0, j1 = sh_idx[0], sh_idx[1]
+        rid0 = float(_reco_id[i][j0])
+        rid1 = float(_reco_id[i][j1])
+        cids = np.asarray(_sp_cid[i], dtype=float)
+        spx  = np.asarray(_sp_x[i], dtype=float)
+        spy  = np.asarray(_sp_y[i], dtype=float)
+        spz  = np.asarray(_sp_z[i], dtype=float)
+        # A few spacepoints are NaN (e.g. one in run 4d nue LYAtt DetVar hist_5); they would make the SVD fail
+        finite = np.isfinite(spx) & np.isfinite(spy) & np.isfinite(spz)
+        m0 = (cids == rid0) & finite; m1 = (cids == rid1) & finite
+        if m0.sum() < 3 or m1.sum() < 3:
+            _append_pca_nan(); continue
+        pts0 = np.column_stack([spx[m0], spy[m0], spz[m0]])
+        pts1 = np.column_stack([spx[m1], spy[m1], spz[m1]])
+        c0, d0 = _pca_primary_axis(pts0)
+        c1, d1 = _pca_primary_axis(pts1)
+
+        # Compute the PCA vertex (closest-approach midpoint) first so we can
+        # use it to orient the directions away from the vertex.
+        w0_vec = c0 - c1
+        b_dot  = np.dot(d0, d1)
+        dd     = np.dot(d0, w0_vec)
+        e      = np.dot(d1, w0_vec)
+        denom  = 1.0 - b_dot * b_dot
+        if abs(denom) < 1e-10:
+            # Parallel axes: use midpoint of centroids as orientation reference
+            vtx_ref = 0.5 * (c0 + c1)
+            mid = None
+        else:
+            t   = (b_dot * e - dd) / denom
+            s   = (e - b_dot * dd) / denom
+            mid = 0.5 * ((c0 + t * d0) + (c1 + s * d1))
+            vtx_ref = mid
+
+        # Orient each direction to point away from the vertex reference
+        if np.dot(c0 - vtx_ref, d0) < 0:
+            d0 = -d0
+        if np.dot(c1 - vtx_ref, d1) < 0:
+            d1 = -d1
+
+        # Per-shower centroid, direction, and extent along the PCA axis
+        for k, (c, d, pts) in enumerate([(c0, d0, pts0), (c1, d1, pts1)]):
+            projs = (pts - c) @ d  # signed distances from centroid along axis
+            _pca_cols[f"wc_2shw_pca_shw{k}_cx"].append(float(c[0]))
+            _pca_cols[f"wc_2shw_pca_shw{k}_cy"].append(float(c[1]))
+            _pca_cols[f"wc_2shw_pca_shw{k}_cz"].append(float(c[2]))
+            _pca_cols[f"wc_2shw_pca_shw{k}_dx"].append(float(d[0]))
+            _pca_cols[f"wc_2shw_pca_shw{k}_dy"].append(float(d[1]))
+            _pca_cols[f"wc_2shw_pca_shw{k}_dz"].append(float(d[2]))
+            _pca_cols[f"wc_2shw_pca_shw{k}_t_min"].append(float(projs.min()))
+            _pca_cols[f"wc_2shw_pca_shw{k}_t_max"].append(float(projs.max()))
+
+        if mid is None:
             wc_2shw_pca_vtx_xs.append(np.nan)
             wc_2shw_pca_vtx_ys.append(np.nan)
             wc_2shw_pca_vtx_zs.append(np.nan)
-            for lst in _pca_cols.values():
-                lst.append(np.nan)
-
-        for i in tqdm(range(df.shape[0]), desc="Computing WC two-shower PCA vertex", mininterval=10):
-            pdg_arr = reco_pdg[i]
-            if isinstance(pdg_arr, float) or not hasattr(pdg_arr, '__getitem__'):
-                _append_pca_nan(); continue
-            sh_idx = [j for j in range(len(pdg_arr)) if pdg_arr[j] == 11]
-            if len(sh_idx) < 2:
-                _append_pca_nan(); continue
-            sh_idx.sort(key=lambda j: reco_startMomentum[i][j][3], reverse=True)
-            j0, j1 = sh_idx[0], sh_idx[1]
-            rid0 = float(_reco_id[i][j0])
-            rid1 = float(_reco_id[i][j1])
-            cids = np.asarray(_sp_cid[i], dtype=float)
-            spx  = np.asarray(_sp_x[i], dtype=float)
-            spy  = np.asarray(_sp_y[i], dtype=float)
-            spz  = np.asarray(_sp_z[i], dtype=float)
-            m0 = cids == rid0; m1 = cids == rid1
-            if m0.sum() < 3 or m1.sum() < 3:
-                _append_pca_nan(); continue
-            pts0 = np.column_stack([spx[m0], spy[m0], spz[m0]])
-            pts1 = np.column_stack([spx[m1], spy[m1], spz[m1]])
-            c0, d0 = _pca_primary_axis(pts0)
-            c1, d1 = _pca_primary_axis(pts1)
-
-            # Compute the PCA vertex (closest-approach midpoint) first so we can
-            # use it to orient the directions away from the vertex.
-            w0_vec = c0 - c1
-            b_dot  = np.dot(d0, d1)
-            dd     = np.dot(d0, w0_vec)
-            e      = np.dot(d1, w0_vec)
-            denom  = 1.0 - b_dot * b_dot
-            if abs(denom) < 1e-10:
-                # Parallel axes: use midpoint of centroids as orientation reference
-                vtx_ref = 0.5 * (c0 + c1)
-                mid = None
-            else:
-                t   = (b_dot * e - dd) / denom
-                s   = (e - b_dot * dd) / denom
-                mid = 0.5 * ((c0 + t * d0) + (c1 + s * d1))
-                vtx_ref = mid
-
-            # Orient each direction to point away from the vertex reference
-            if np.dot(c0 - vtx_ref, d0) < 0:
-                d0 = -d0
-            if np.dot(c1 - vtx_ref, d1) < 0:
-                d1 = -d1
-
-            # Per-shower centroid, direction, and extent along the PCA axis
-            for k, (c, d, pts) in enumerate([(c0, d0, pts0), (c1, d1, pts1)]):
-                projs = (pts - c) @ d  # signed distances from centroid along axis
-                _pca_cols[f"wc_2shw_pca_shw{k}_cx"].append(float(c[0]))
-                _pca_cols[f"wc_2shw_pca_shw{k}_cy"].append(float(c[1]))
-                _pca_cols[f"wc_2shw_pca_shw{k}_cz"].append(float(c[2]))
-                _pca_cols[f"wc_2shw_pca_shw{k}_dx"].append(float(d[0]))
-                _pca_cols[f"wc_2shw_pca_shw{k}_dy"].append(float(d[1]))
-                _pca_cols[f"wc_2shw_pca_shw{k}_dz"].append(float(d[2]))
-                _pca_cols[f"wc_2shw_pca_shw{k}_t_min"].append(float(projs.min()))
-                _pca_cols[f"wc_2shw_pca_shw{k}_t_max"].append(float(projs.max()))
-
-            if mid is None:
-                wc_2shw_pca_vtx_xs.append(np.nan)
-                wc_2shw_pca_vtx_ys.append(np.nan)
-                wc_2shw_pca_vtx_zs.append(np.nan)
-                continue
-            wc_2shw_pca_vtx_xs.append(float(mid[0]))
-            wc_2shw_pca_vtx_ys.append(float(mid[1]))
-            wc_2shw_pca_vtx_zs.append(float(mid[2]))
-    else:
-        _nan_list = [np.nan] * df.shape[0]
-        wc_2shw_pca_vtx_xs = list(_nan_list)
-        wc_2shw_pca_vtx_ys = list(_nan_list)
-        wc_2shw_pca_vtx_zs = list(_nan_list)
-        for lst in _pca_cols.values():
-            lst.extend(_nan_list)
+            continue
+        wc_2shw_pca_vtx_xs.append(float(mid[0]))
+        wc_2shw_pca_vtx_ys.append(float(mid[1]))
+        wc_2shw_pca_vtx_zs.append(float(mid[2]))
 
     df["wc_2shw_pca_vtx_x"] = wc_2shw_pca_vtx_xs
     df["wc_2shw_pca_vtx_y"] = wc_2shw_pca_vtx_ys
@@ -1440,6 +1466,25 @@ def do_wc_postprocessing(df):
         "pandoravtx":  (df["pandora_reco_nu_vtx_sce_x"].to_numpy(), df["pandora_reco_nu_vtx_sce_y"].to_numpy(), df["pandora_reco_nu_vtx_sce_z"].to_numpy()),
     }
     num_protons_35_MeV_75cm_lists = {k: [] for k in proton_vtx_defs}
+    reco_shower_E_for_vtx = df["wc_reco_showerMomentum"].to_numpy()
+
+    def proton_vtx_is_valid(k, i):
+        """False for NaN vertices and each vertex's no-vertex default: WC nu vtx (-1, -1, -1),
+        WC shower vtx when there is no reco shower (showerMomentum[3] <= 0; vtx (-1, -1, -1)),
+        lantern -999, gLEE -99999, Pandora -3.4e38 (no neutrino slice)."""
+        vx, vy, vz = proton_vtx_defs[k]
+        x, y, z = float(vx[i]), float(vy[i]), float(vz[i])
+        if not (np.isfinite(x) and np.isfinite(y) and np.isfinite(z)):
+            return False
+        if x <= -900 or y <= -900 or z <= -900:
+            return False
+        if k == "wcvtx" and x == -1 and y == -1 and z == -1:
+            return False
+        if k == "wcshwrvtx":
+            shower_mom = reco_shower_E_for_vtx[i]
+            if (isinstance(shower_mom, float) and np.isnan(shower_mom)) or not (shower_mom[3] > 0):
+                return False
+        return True
 
     for i in tqdm(range(df.shape[0]), desc="Adding WC reco prim proton and other track variables", mininterval=10):
         if isinstance(reco_pdg[i], float) and np.isnan(reco_pdg[i]):
@@ -1463,8 +1508,7 @@ def do_wc_postprocessing(df):
         max_prim_other_track_costheta = -2.
         max_prim_other_track_phi = -999.
         num_protons_35_MeV_75cm = {k: 0 for k in proton_vtx_defs}
-        vtx_valid = {k: not (isinstance(vx[i], float) and np.isnan(vx[i]))
-                     for k, (vx, vy, vz) in proton_vtx_defs.items()}
+        vtx_valid = {k: proton_vtx_is_valid(k, i) for k in proton_vtx_defs}
         for j in range(num_particles):
             if reco_pdg[i][j] == 2212 and reco_startMomentum[i][j][3] * 1000. - 938.272088 > 35.: # proton (any, not just primary); [3] is the total energy in GeV, so cut on KE in MeV like the truth version above
                 for k, (vx, vy, vz) in proton_vtx_defs.items():
@@ -1484,7 +1528,7 @@ def do_wc_postprocessing(df):
                         max_prim_proton_energy = ke
                         max_prim_proton_costheta = reco_startMomentum[i][j][2] / tot_momentum if tot_momentum > 0 else -2. # p_z / |p| (dividing by [3] would squash costheta)
                         max_prim_proton_phi = np.arctan2(reco_startMomentum[i][j][1], reco_startMomentum[i][j][0]) * 180. / np.pi
-                elif reco_pdg[i][j] == 13: # other track (I think 13 is the only one)
+                elif abs(reco_pdg[i][j]) in (13, 211): # other track: WC reco labels non-proton tracks 13 or 211 (same as the multiplicity counters above)
                     ke = reco_startMomentum[i][j][3] * 1000. - 105.6583755 # [3] is the total energy in GeV, store KE in MeV under the muon hypothesis
                     if ke > max_prim_other_track_energy:
                         tot_momentum = np.sqrt(reco_startMomentum[i][j][0]**2 + reco_startMomentum[i][j][1]**2 + reco_startMomentum[i][j][2]**2)
@@ -1500,7 +1544,7 @@ def do_wc_postprocessing(df):
         max_prim_other_track_costhetas.append(max_prim_other_track_costheta)
         max_prim_other_track_phis.append(max_prim_other_track_phi)
         for k in proton_vtx_defs:
-            num_protons_35_MeV_75cm_lists[k].append(num_protons_35_MeV_75cm[k])
+            num_protons_35_MeV_75cm_lists[k].append(num_protons_35_MeV_75cm[k] if vtx_valid[k] else np.nan) # NaN, not 0, when that vertex doesn't exist
 
     # add all new columns in one concat to avoid DataFrame fragmentation
     # (many individual df[col] = ... inserts trigger pandas PerformanceWarnings)
@@ -1765,10 +1809,13 @@ def _add_signal_category(all_df, name, queries, labels, debug_columns=None, veri
                        if c in all_df.columns), None)
     print(f"\n{name} signal categories (weighted by {weight_col or 'unweighted count'}):")
     for i, label in enumerate(labels):
-        sub = all_df.filter(pl.col(col_name) == i)
-        wsum = sub[weight_col].sum() if weight_col is not None else None
+        in_cat = pl.col(col_name) == i
+        n_cat, wsum = all_df.select(
+            in_cat.sum(),
+            pl.col(weight_col).filter(in_cat).sum() if weight_col is not None else pl.lit(None),
+        ).row(0)
         wsum = 0.0 if wsum is None else wsum
-        print(f"    {label}: {wsum:.2f} ({sub.height})")
+        print(f"    {label}: {wsum:.2f} ({n_cat})")
 
     # Coalesce nulls so a null condition counts as not-matched (otherwise the
     # cast-to-Int8 sum would be null and slip past the count check).
@@ -2094,29 +2141,19 @@ def do_pandora_postprocessing(df):
 
         curr_event_processed_var_dic = {}
 
-        for var in pandora_vector_vars:
-            curr_event_processed_var_dic[f"pandora_max3_len_trk_{var}"] = np.nan
-            curr_event_processed_var_dic[f"pandora_max2_len_trk_{var}"] = np.nan
-            curr_event_processed_var_dic[f"pandora_max_len_trk_{var}"] = np.nan
-        
-        max_pfp_len = 0
-        max2_pfp_len = -1
-        max3_pfp_len = -2
-        for pfp_i in range(len(curr_event_vector_var_dic[pandora_vector_vars_with_prefix[0]])):
-            curr_pfp_len = curr_event_vector_var_dic["pandora_trk_len_v"][pfp_i]
-            if curr_pfp_len > max_pfp_len:
-                for var in pandora_vector_vars:
-                    curr_event_processed_var_dic[f"pandora_max3_len_trk_{var}"] = curr_event_processed_var_dic[f"pandora_max2_len_trk_{var}"]
-                    curr_event_processed_var_dic[f"pandora_max2_len_trk_{var}"] = curr_event_processed_var_dic[f"pandora_max_len_trk_{var}"]
-                    curr_event_processed_var_dic[f"pandora_max_len_trk_{var}"] = curr_event_vector_var_dic[f"pandora_{var}"][pfp_i]
-            elif curr_pfp_len > max2_pfp_len:
-                for var in pandora_vector_vars:
-                    curr_event_processed_var_dic[f"pandora_max3_len_trk_{var}"] = curr_event_processed_var_dic[f"pandora_max2_len_trk_{var}"]
-                    curr_event_processed_var_dic[f"pandora_max2_len_trk_{var}"] = curr_event_vector_var_dic[f"pandora_{var}"][pfp_i]
-            elif curr_pfp_len > max3_pfp_len:
-                for var in pandora_vector_vars:
-                    curr_event_processed_var_dic[f"pandora_max_len_trk_{var}"] = curr_event_vector_var_dic[f"pandora_{var}"][pfp_i]
-        
+        # the PFPs with the three largest trk_len, longest first; NaN when there are fewer.  PFPs without a track
+        # fit (trk_len = -3.4e38 sentinel) or with non-positive length are skipped
+        # (before 2026-11-23 a bug never updated the running maxima, so these slots held the *last* three PFPs
+        # with trk_len > 0 in vector order instead, "max" being the last one)
+        trk_lens = np.asarray(curr_event_vector_var_dic["pandora_trk_len_v"], dtype=float)
+        finite_idx = np.flatnonzero(np.isfinite(trk_lens) & (trk_lens > 0))
+        longest = finite_idx[np.argsort(-trk_lens[finite_idx], kind="stable")][:3]
+        for slot_i, slot in enumerate(["max", "max2", "max3"]):
+            for var in pandora_vector_vars:
+                curr_event_processed_var_dic[f"pandora_{slot}_len_trk_{var}"] = (
+                    curr_event_vector_var_dic[f"pandora_{var}"][longest[slot_i]] if slot_i < len(longest) else np.nan
+                )
+
         for processed_var in curr_event_processed_var_dic.keys():
             processed_var_dic[processed_var].append(curr_event_processed_var_dic[processed_var])
 
@@ -2124,7 +2161,9 @@ def do_pandora_postprocessing(df):
 
 
 def add_afro_1mu1p_sel(df):
-    """Append the Afro 1mu1p columns"""
+    """Append the Afro 1mu1p columns: afro_1mu1p_sel (Pandora reference selection + the WC generic, FC and
+    numu-score cuts; the z-expansion selection, which the STVs are filled for), afro_1mu1p_pandora_sel (the
+    Pandora reference selection alone), and the truth columns."""
     missing_columns = [col for col in REQUIRED_RECO_SELECTION_COLUMNS if col not in df.columns]
     if missing_columns:
         raise ValueError(f"Missing columns needed for add_afro_1mu1p_sel: {missing_columns}")
@@ -2137,7 +2176,8 @@ def add_afro_1mu1p_sel(df):
     )
 
     n_events = len(df)
-    selected = np.zeros(n_events, dtype=bool)
+    pandora_selected = np.zeros(n_events, dtype=bool)
+    passes_wc = np.asarray(passes_afro_1mu1p_wc_cuts(column_arrays), dtype=bool)
     true_1mu1p = np.zeros(n_events, dtype=np.int64)
     reco_muon_vectors = np.full((n_events, 3), np.nan)
     reco_proton_vectors = np.full((n_events, 3), np.nan)
@@ -2145,9 +2185,9 @@ def add_afro_1mu1p_sel(df):
     true_proton_vectors = np.full((n_events, 3), np.nan)
     for event_idx in tqdm(range(n_events), desc="Adding one muon one proton selection", mininterval=10):
         event_data = {col: values[event_idx] for col, values in column_arrays.items()}
-        passes_selection, muon_vector, proton_vector = evaluate_afro_1mu1p_reco_event(event_data)
-        if passes_selection:
-            selected[event_idx] = True
+        passes_selection, muon_vector, proton_vector = evaluate_afro_1mu1p_reco_event(event_data, apply_wc_cuts=False)
+        pandora_selected[event_idx] = passes_selection
+        if passes_selection and passes_wc[event_idx]:
             reco_muon_vectors[event_idx] = muon_vector
             reco_proton_vectors[event_idx] = proton_vector
         if has_truth_columns:
@@ -2158,16 +2198,19 @@ def add_afro_1mu1p_sel(df):
                 true_muon_vectors[event_idx] = muon_vector
                 true_proton_vectors[event_idx] = proton_vector
 
+    selected = pandora_selected & passes_wc
     stv_columns = stv_columns_from_vectors(reco_muon_vectors, reco_proton_vectors, selected, STV_COLUMN_NAMES)
     stv_columns.update(stv_columns_from_vectors(true_muon_vectors, true_proton_vectors, true_1mu1p == 1, TRUE_STV_COLUMN_NAMES))
 
     if isinstance(df, pl.DataFrame):
         return df.with_columns(
-            [pl.Series("afro_1mu1p_sel", selected), pl.Series("afro_1mu1p_true", true_1mu1p)]
+            [pl.Series("afro_1mu1p_sel", selected), pl.Series("afro_1mu1p_pandora_sel", pandora_selected),
+             pl.Series("afro_1mu1p_true", true_1mu1p)]
             + [pl.Series(column_name, values) for column_name, values in stv_columns.items()]
         )
 
     df["afro_1mu1p_sel"] = selected
+    df["afro_1mu1p_pandora_sel"] = pandora_selected
     df["afro_1mu1p_true"] = true_1mu1p
     for column_name, values in stv_columns.items():
         df[column_name] = values
@@ -2225,8 +2268,9 @@ def do_glee_postprocessing(df):
         if not (isinstance(temp_list, (float, np.floating)) or not hasattr(temp_list, '__len__') or len(temp_list) == 0): 
             # looping over all unassoc hits
             for unassoc_hit_j in range(len(temp_list)):
-                # saving values for the closest unassoc hit to the track
-                if isolation_min_dist_trk_unassoc[event_i][unassoc_hit_j] < min_dist:
+                # saving values for the closest unassoc hit to the track; planes without unassociated
+                # hits carry the -999 default, which would otherwise always win the minimum
+                if 0 <= isolation_min_dist_trk_unassoc[event_i][unassoc_hit_j] < min_dist:
                     min_dist = isolation_min_dist_trk_unassoc[event_i][unassoc_hit_j]
                     curr_min_isolation_min_dist_trk_unassoc = isolation_min_dist_trk_unassoc[event_i][unassoc_hit_j]
                     curr_min_isolation_min_dist_trk_shr = isolation_min_dist_trk_shr[event_i][unassoc_hit_j]
@@ -3092,7 +3136,7 @@ def do_lantern_postprocessing(df):
                     second_max_nonprimary_shower_CosTheta = curr_showerCosTheta[shower_i]
                     second_max_nonprimary_shower_CosThetaY = curr_showerCosThetaY[shower_i]
                     second_max_nonprimary_shower_DistToVtx = curr_showerDistToVtx[shower_i]
-
+                continue # secondary showers only fill the nonprimary variables above, not the primary-shower ones below
 
             if curr_showerPID[shower_i] == 22:
                 curr_num_photons += 1
@@ -3236,7 +3280,8 @@ def do_lantern_postprocessing(df):
             dot_product = np.dot(photon_1_dir, photon_2_dir)
             dot_product = np.clip(dot_product, -1.0, 1.0) # accounting for floating point errors near 1 or -1
             diphoton_opening_angle = np.arccos(dot_product) * 180 / np.pi
-            diphoton_costheta = diphoton_momentum[2] / diphoton_energy
+            diphoton_momentum_mag = np.linalg.norm(diphoton_momentum)
+            diphoton_costheta = diphoton_momentum[2] / diphoton_momentum_mag if diphoton_momentum_mag > 0 else np.nan
             diphoton_mass_squared = diphoton_energy**2 - diphoton_momentum[0]**2 - diphoton_momentum[1]**2 - diphoton_momentum[2]**2
             diphoton_mass_squared = np.clip(diphoton_mass_squared, 0.0, None) # accounting for floating point errors near 0
             diphoton_mass = np.sqrt(diphoton_mass_squared)
@@ -3925,7 +3970,7 @@ def do_lantern_postprocessing(df):
         "lantern_prim_charged_pion_track_max_piscore": prim_charged_pion_track_max_piscores,
     })
 
-    df = pd.concat([df, pd.DataFrame(new_lantern_cols_dic)], axis=1)
+    df = pd.concat([df, pd.DataFrame(new_lantern_cols_dic, index=df.index)], axis=1)
 
     return df
 
@@ -3986,13 +4031,24 @@ def do_combined_postprocessing(df):
         ),
     ])
 
-    # changing to nan when lantern vtx is the default (-999, -999, -999)
-    # the WC vtx will always be valid after generic neutrino selection
-    # the Pandora vtx will always be valid since a slice is always chosen
+    # changing to nan when a vertex is its no-vertex default:
+    # lantern (-999, -999, -999); WC (-1, -1, -1), which never survives the generic neutrino selection;
+    # Pandora -3.4e38 when no neutrino slice was found (the float32 distance overflows to inf);
+    # gLEE -99999
+    lantern_invalid = (pl.col("lantern_vtxX") - (-999)).abs() < 1e-2
+    wc_invalid = (pl.col("wc_reco_nuvtxX") == -1) & (pl.col("wc_reco_nuvtxY") == -1) & (pl.col("wc_reco_nuvtxZ") == -1)
+    pandora_invalid = pl.col("pandora_reco_nu_vtx_x").abs() > 1e30
+    glee_invalid = pl.col("glee_reco_vertex_x") < -9999
+    def _nan_if(cond, col):
+        return pl.when(cond).then(np.nan).otherwise(pl.col(col)).alias(col)
     df = df.with_columns([
-        pl.when((pl.col("lantern_vtxX") - (-999)).abs() < 1e-2).then(np.nan).otherwise(pl.col("wc_lantern_dist")).alias("wc_lantern_dist"),
-        pl.when((pl.col("lantern_vtxX") - (-999)).abs() < 1e-2).then(np.nan).otherwise(pl.col("lantern_pandora_dist")).alias("lantern_pandora_dist"),
-        pl.when((pl.col("lantern_vtxX") - (-999)).abs() < 1e-2).then(np.nan).otherwise(pl.col("lantern_truth_dist")).alias("lantern_truth_dist"),
+        _nan_if(wc_invalid | pandora_invalid, "wc_pandora_dist"),
+        _nan_if(wc_invalid | lantern_invalid, "wc_lantern_dist"),
+        _nan_if(lantern_invalid | pandora_invalid, "lantern_pandora_dist"),
+        _nan_if(wc_invalid, "wc_truth_dist"),
+        _nan_if(pandora_invalid, "pandora_truth_dist"),
+        _nan_if(lantern_invalid, "lantern_truth_dist"),
+        _nan_if(glee_invalid, "glee_truth_dist"),
     ])
 
     return df
@@ -4037,44 +4093,56 @@ def _config_total_goal_pots(pot_dic, weight_configs):
     return totals
 
 
-def _data_pot_per_detailed_period(pot_dic):
-    """Return {detailed_run_period: summed beam-on data POT} from pot_dic."""
-    out = defaultdict(float)
-    for (ft, drp), v in pot_dic.items():
-        if ft == "data":
-            out[drp] += v
-    return dict(out)
-
-
 def _spread_run_period_series(n_rows, pot_dic, weight_configs, seed):
-    """Randomly assign each of n_rows events ONE detailed_run_period ∝ beam-on data POT.
+    """Spread n_rows events of a sample normalized to the full exposure over run periods.
 
-    Used for the samples that are normalized to each config's FULL goal POT with a
-    period-independent weight (the derived coherent-1g rows and the dedicated
-    rad-corr simulation): a single copy of each event is kept (duplicating
-    into every run period would undercount the per-bin MC variance), so the runs-1-5
-    total is exact and only the per-run split carries Monte-Carlo noise.
+    Used for the derived coherent-1g rows and the dedicated rad-corr simulation, whose
+    events come from one run period's files but should cover runs 1-5.  A single copy
+    of each event is kept (duplicating into every run period would undercount the
+    per-bin MC variance): each event is randomly assigned ONE detailed_run_period in
+    proportion to the expected full-dataset POT of that period
+    (expected_full_dataset_data_POT_by_detailed_period), i.e. the physical exposure,
+    independent of which open-data / fake-data files exist.
 
-    Returns the list of Series to set: detailed_run_period plus, per config,
-    normalizing_run_period_<name> (via its run_period_map) and norm_goal_pot_<name>
-    (that period's goal POT, or null where the period is unmapped in the config).
+    Each config then normalizes these rows like any other overlay: the n_g rows that
+    land in normalizing group g of the config are treated as carrying the fraction
+    n_g / n_rows of the sample, so their scale is goal_c(g) * n_rows / n_g and every
+    group's total matches its own goal POT (in expectation over the per-event base
+    weights).  Rows in a detailed period the config does not map get a null
+    normalizing period, goal and scale (-> null weight), as for every other sample.
+
+    Returns (series, scales): series is the list of Series to set (detailed_run_period
+    plus, per config, normalizing_run_period_<name> and norm_goal_pot_<name>); scales
+    maps config name -> numpy array of goal_c(g) * n_rows / n_g (NaN where unmapped).
+    The caller turns a scale into a weight: (per-POT weight) * scale.
     """
-    data_pot_per_period = _data_pot_per_detailed_period(pot_dic)
-    det_periods = list(data_pot_per_period.keys())
-    det_pots = np.array([data_pot_per_period[d] for d in det_periods], dtype=float)
+    periods = list(expected_full_dataset_data_POT_by_detailed_period.keys())
+    pots = np.array([expected_full_dataset_data_POT_by_detailed_period[d] for d in periods], dtype=float)
     rng = np.random.default_rng(seed)
-    idx = rng.choice(len(det_periods), size=n_rows, p=det_pots / det_pots.sum())
-    det_arr = [det_periods[i] for i in idx]
+    det_arr = np.array(periods, dtype=object)[rng.choice(len(periods), size=n_rows, p=pots / pots.sum())]
 
-    out = [pl.Series("detailed_run_period", det_arr, dtype=pl.String)]
+    series = [pl.Series("detailed_run_period", det_arr.tolist(), dtype=pl.String)]
+    scales = {}
     for config in weight_configs:
         name = config["name"]
         goal_dic = _compute_config_pot_dics(pot_dic, config)[1]
-        nrp_arr = [config["run_period_map"].get(d) for d in det_arr]
-        goal_arr = [goal_dic.get(nrp) if nrp is not None else None for nrp in nrp_arr]
-        out.append(pl.Series(f"normalizing_run_period_{name}", nrp_arr, dtype=pl.String))
-        out.append(pl.Series(f"norm_goal_pot_{name}", goal_arr, dtype=pl.Float64))
-    return out
+        nrp_arr = np.array([config["run_period_map"].get(d) for d in det_arr], dtype=object)
+        scale = np.full(n_rows, np.nan)
+        goal_arr = np.full(n_rows, np.nan)
+        for nrp, goal in goal_dic.items():
+            in_g = nrp_arr == nrp
+            n_g = int(in_g.sum())
+            if n_g == 0:
+                if goal > 0:
+                    raise ValueError(f"config '{name}': no spread rows landed in normalizing run period {nrp} "
+                                     f"(goal POT {goal:.3e}) out of {n_rows}; cannot normalize that group")
+                continue
+            scale[in_g] = goal * n_rows / n_g
+            goal_arr[in_g] = goal
+        series.append(pl.Series(f"normalizing_run_period_{name}", nrp_arr.tolist(), dtype=pl.String))
+        series.append(pl.Series(f"norm_goal_pot_{name}", goal_arr, dtype=pl.Float64, nan_to_null=True))
+        scales[name] = scale
+    return series, scales
 
 
 def apply_rad_corr_sim_normalization(df, pot_dic, weight_configs, seed=34567):
@@ -4089,12 +4157,13 @@ def apply_rad_corr_sim_normalization(df, pot_dic, weight_configs, seed=34567):
 
     The sample exists only in run 5, so do_orthogonalization_and_POT_weighting can only
     scale it to the run-5 normalizing group's goal POT.  It should instead cover runs 1-5,
-    so every row's net weight is replaced by
+    so each event is randomly assigned ONE detailed_run_period ∝ expected full-dataset
+    POT and every row's net weight is replaced by
 
-        weight_cv_weight_spline * (config total goal POT) / (sample POT)
+        weight_cv_weight_spline * goal_c(g) / (sample POT * n_g / n)
 
-    and each event is randomly assigned ONE detailed_run_period ∝ beam-on data POT
-    (_spread_run_period_series).  Call after apply_rootino_correction: the sample's
+    for the normalizing group g its period falls in (null where the config does not map
+    the period); see _spread_run_period_series.  Call after apply_rootino_correction: the sample's
     ROOTino events are valid run-5 events, so they get no runs-1-3 zeroing and no
     runs-4-5 rescale (pre_rootino_<weight_col> is set to the same new weight).  The
     per-event pi0-Dalitz and hA2025 factors are folded in later, as for every sample.
@@ -4109,16 +4178,15 @@ def apply_rad_corr_sim_normalization(df, pot_dic, weight_configs, seed=34567):
     sim_pot = sum(v for (ft, _drp), v in pot_dic.items() if ft == "numucc_rad_corr_sim")
     if sim_pot <= 0:
         raise ValueError("numucc_rad_corr_sim events present but no POT for it in pot_dic!")
-    total_goal_pots = _config_total_goal_pots(pot_dic, weight_configs)
     print(f"normalizing {n_sim} numucc_rad_corr_sim events: sample POT = {sim_pot:.4e}, "
-          f"per-config total goal POT = {total_goal_pots}")
+          f"per-config total goal POT = {_config_total_goal_pots(pot_dic, weight_configs)}")
 
     sim_df = df.filter(is_sim)
-    new_series = _spread_run_period_series(sim_df.height, pot_dic, weight_configs, seed)
+    new_series, scales = _spread_run_period_series(sim_df.height, pot_dic, weight_configs, seed)
     for config in weight_configs:
         wcol = config["weight_col"]
-        weight = (sim_df["weight_cv_weight_spline"].cast(pl.Float64)
-                  * (total_goal_pots[config["name"]] / sim_pot)).cast(pl.Float32)
+        weight = pl.Series(wcol, sim_df["weight_cv_weight_spline"].cast(pl.Float64).to_numpy()
+                           * scales[config["name"]] / sim_pot, nan_to_null=True).cast(pl.Float32)
         new_series.append(weight.alias(wcol))
         if f"pre_rootino_{wcol}" in sim_df.columns:
             new_series.append(weight.alias(f"pre_rootino_{wcol}"))
@@ -4138,16 +4206,16 @@ def apply_nc_coh_1g_reweighting(df, pot_dic, weight_configs, seed=23456):
     compute_nc_coh_1g_reweighting first to (re)generate that parquet from the
     central sample.
 
-    The saved weight is POT-independent (events per POT).  For each weighting
-    config the final per-event net weight is coherent_1g_weight_per_pot times that
-    config's total goal POT, so each config's coherent contribution is normalized
-    to its own full exposure.  Like the rad-corr simulation, each appended event is then
-    randomly assigned ONE detailed_run_period in proportion to the per-period beam-on
-    data POT -- rather than inheriting the parent iso1g run-4-5 period -- so the
-    coherent contribution is spread across runs 1-5 consistently with it.  The
-    weight is period-independent (it uses the full goal POT), so the runs-1-5 total is
-    exact and only the per-run split carries Monte-Carlo noise; norm_goal_pot_<config>
-    and normalizing_run_period_<config> are reset to match the reassigned period.
+    The saved weight is POT-independent (events per POT).  Like the rad-corr
+    simulation, each appended event is randomly assigned ONE detailed_run_period in
+    proportion to the expected full-dataset POT -- rather than inheriting the parent
+    iso1g run period -- and for each weighting config its net weight is
+    coherent_1g_weight_per_pot * goal_c(g) * n / n_g, where g is the config's
+    normalizing group for that period and n_g / n the fraction of the coherent rows
+    landing in g (null where the config does not map the period).  Each group's
+    coherent total then matches its own goal POT; norm_goal_pot_<config> and
+    normalizing_run_period_<config> are reset to match the reassigned period.  See
+    _spread_run_period_series.
 
     Accepts either an eager DataFrame or a LazyFrame.
 
@@ -4167,8 +4235,7 @@ def apply_nc_coh_1g_reweighting(df, pot_dic, weight_configs, seed=23456):
     )
     print("  coherent_weights parquet queued for lazy scan")
 
-    total_goal_pots = _config_total_goal_pots(pot_dic, weight_configs)
-    print(f"  coherent per-config total goal POT: {total_goal_pots}")
+    print(f"  coherent per-config total goal POT: {_config_total_goal_pots(pot_dic, weight_configs)}")
 
     lf = df if is_lazy else df.lazy()
 
@@ -4177,30 +4244,33 @@ def apply_nc_coh_1g_reweighting(df, pot_dic, weight_configs, seed=23456):
         # inner join: events in empty coherent bins are dropped
         .join(coherent_weights_lf, on=["run", "subrun", "event"], how="inner")
         .with_columns([
-            # one net-weight column per config: per-POT weight * that config's total goal POT
-            (pl.col("coherent_1g_weight_per_pot") * total_goal_pots[c["name"]])
-              .cast(pl.Float32).alias(c["weight_col"])
-            for c in weight_configs
-        ])
-        .with_columns([
             pl.lit("NC_coherent_1g_reweighted").alias("filetype"),
             pl.lit(False).alias("normal_overlay"),
             pl.lit(False).alias("del1g_overlay"),
             pl.lit(False).alias("iso1g_overlay"),
+            # the photon-gun parent has no neutrino (its wc_truth_nuEnergy is the photon
+            # energy and wc_truth_nuPdg is 22); replace with the true nu energy sampled
+            # from the reference coherent simulation in compute_nc_coh_1g_reweighting,
+            # and describe the event as an NC numu interaction.  create_rw_syst_df.py
+            # uses this wc_truth_nuEnergy to borrow flux weights from nu_overlay events.
+            pl.col("coherent_1g_true_nuEnergy").cast(pl.Float32).alias("wc_truth_nuEnergy"),
+            pl.lit(14).cast(pl.Int32).alias("wc_truth_nuPdg"),
+            pl.lit(False).alias("wc_truth_isCC"),
         ])
-        .drop("coherent_1g_weight_per_pot")
+        .drop(["coherent_1g_true_nuEnergy"])
     )
 
     def _spread_coherent_run_periods(cdf):
-        """Spread the appended coherent events across run periods like the rad-corr
-        simulation: each event keeps its already-computed full-goal-POT weight but is
-        randomly assigned ONE detailed_run_period ∝ beam-on data POT (instead of
-        inheriting the parent iso1g run-4-5 period).  The weight is period-independent
-        so the runs-1-5 total is unchanged; norm_goal_pot_<config> and
-        normalizing_run_period_<config> are reset to match the reassigned period."""
+        """Assign each appended coherent event ONE detailed_run_period and set its
+        per-config net weight from the per-POT weight (see _spread_run_period_series)."""
         if cdf.height == 0:
-            return cdf
-        return cdf.with_columns(_spread_run_period_series(cdf.height, pot_dic, weight_configs, seed))
+            return cdf.with_columns([pl.lit(None, dtype=pl.Float32).alias(c["weight_col"])
+                                     for c in weight_configs]).drop("coherent_1g_weight_per_pot")
+        series, scales = _spread_run_period_series(cdf.height, pot_dic, weight_configs, seed)
+        w_per_pot = cdf["coherent_1g_weight_per_pot"].cast(pl.Float64).to_numpy()
+        series += [pl.Series(c["weight_col"], w_per_pot * scales[c["name"]], nan_to_null=True).cast(pl.Float32)
+                   for c in weight_configs]
+        return cdf.with_columns(series).drop("coherent_1g_weight_per_pot")
 
     print("  collecting coherent_1g rows...")
     coherent_1g_df = _spread_coherent_run_periods(coherent_1g_lf.collect())

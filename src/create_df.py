@@ -16,6 +16,7 @@ from ntuple_variables.variables import wc_T_spacepoints_vars, wc_T_eval_vars, wc
 from ntuple_variables.variables import blip_vars, pandora_vars, glee_vars, glee_eventweight_vars, lantern_vars, vector_columns
 from postprocessing import do_orthogonalization_and_POT_weighting, apply_rootino_correction, add_extra_true_photon_variables, do_spacepoint_postprocessing, add_signal_categories, verify_signal_categories
 from postprocessing import do_wc_postprocessing, do_pandora_postprocessing, do_lantern_postprocessing, do_combined_postprocessing, do_glee_postprocessing
+from pelee_nue_selection import add_pelee_nue_selections
 from postprocessing import add_afro_1mu1p_sel
 from blip_postprocessing import do_blip_postprocessing_with_deex
 from postprocessing import remove_vector_variables, change_dtypes
@@ -136,12 +137,12 @@ def _detailed_run_period_from_filename(filename):
     Checks explicit run-period filename suffixes first, then a few special open
     data filenames, then falls back to substring matches on the lowercased name.
     """
-    # special-case the runs 1-3 open data files, whose "..._N_<X>e19opendata.root"
+    # special-case the runs 1-3 open data files, whose "..._N_<X>e19opendata_v2.root"
     # names contain misleading digits ("5e19", "1e19") that would trip the
     # generic "<N>.root" suffix checks below.
-    if "_1_5e19opendata.root" in filename:
+    if "_1_5e19opendata" in filename:
         return "1"
-    if "_3_1e19opendata.root" in filename:
+    if "_3_1e19opendata" in filename:
         return "3"
     # the dedicated numuCC rad-corr simulation (numucc_radcorr_1g_*.root) is a run-5
     # sample whose filename carries no run-period suffix
@@ -199,7 +200,7 @@ def _filetype_from_filename(filename):
         return "fullosc_overlay"
     if "numucc_radcorr" in fn:
         return "numucc_rad_corr_sim"
-    if "beam_off" in fn or "beamoff" in fn or "ext" in fn:
+    if "beam_off" in fn or "beamoff" in fn:
         return "ext"
     if "nuwro" in fn:
         return "nuwro_fake_data"
@@ -273,7 +274,7 @@ def _get_file_metadata(filename, frac_events=1):
     f.close()
 
     # overwrite POT saved in the file for EXT and data, these need to instead use Zarko's tool
-    # see src/pot_and_trigger_numbers.py and ipynb_notebooks/pot_and_trigger_processing.ipynb for more details
+    # see src/pot_and_trigger_numbers.py (numbers from the MCC910_Samples wiki) for more details
     if filetype == "ext":
         if detailed_run_period not in ext_num_triggers:
             raise ValueError("EXT file num triggers not found!", filename, detailed_run_period)
@@ -482,9 +483,9 @@ def add_nue_flux_sampling_weight(df, file_POT, filename=None, detailed_run_perio
 
     Histograms the file's events in true neutrino energy on the target table's own
     binning (contiguous uniform 50 MeV bins starting at 0), weighted by
-    weight_cv*weight_spline (invalid null/nan/inf/<1e-3/>30 products forced to 1:
-    the validity clamp postprocessing applies, plus a lower bound used only here
-    because cv*spline enters a denominator), converts to a rate per 1e17
+    weight_cv*weight_spline (invalid null/nan/inf/<=0/>30 products forced to 1, the
+    validity clamp postprocessing applies; tiny positive products < 1e-3 are counted
+    as 0, since postprocessing keeps their real ~0 value), converts to a rate per 1e17
     POT, and takes per bin
         target_xs_cv_weight_per_1e17pot / (file cv*spline-weighted events per 1e17 POT)
     as the per-event nue_flux_sampling_weight.  Downstream (postprocessing's
@@ -528,15 +529,19 @@ def add_nue_flux_sampling_weight(df, file_POT, filename=None, detailed_run_perio
     if not np.all(np.isfinite(enu)):
         raise ValueError(f"nue_overlay file has {np.sum(~np.isfinite(enu))} non-finite wc_truth_nuEnergy values!")
 
-    # per-event cv*spline with the same validity clamp postprocessing applies to it,
-    # plus a lower bound used only in this step: pathological tiny positive GENIE
-    # weights (e.g. ~1e-40..1e-8 in the Run4a4c4d5 nue files) pass the standard
-    # clamp, but here cv*spline enters the denominator histogram, where a single
-    # such event alone in a sparse bin would blow up that bin's ratio
-    # same CV-weight source as postprocessing's base weight (Pandora weightTune*weightSpline)
+    # per-event cv*spline with the same validity clamp postprocessing applies to it
+    # (same CV-weight source: Pandora weightTune*weightSpline).  Tiny positive tune
+    # weights (~1e-40..1e-3; ~2.5% of CC events in both nue_overlay and nu_overlay)
+    # pass that clamp, so postprocessing keeps them and those events contribute ~0
+    # to the final histograms.  In this denominator they are counted as 0 for the
+    # same reason: counting them as 1 made the reweighted spectrum ~2% low, and
+    # keeping their real value lets a single such event alone in a sparse bin blow
+    # up that bin's ratio (a ~1e17 weight was seen in a --frac_events 0.01 run).
+    # With 0 they leave the ratio untouched, get the normal bin ratio themselves,
+    # and still contribute ~0 after postprocessing multiplies by their cv*spline.
     cv_spline = (df[GENIE_CV_WEIGHT_COL] * df[GENIE_SPLINE_WEIGHT_COL]).to_numpy().astype(np.float64)
-    invalid = ~np.isfinite(cv_spline) | (cv_spline < 1e-3) | (cv_spline > 30.0)
-    cv_spline = np.where(invalid, 1.0, cv_spline)
+    invalid = ~np.isfinite(cv_spline) | (cv_spline <= 0.0) | (cv_spline > 30.0)
+    cv_spline = np.where(invalid, 1.0, np.where(cv_spline < 1e-3, 0.0, cv_spline))
 
     bin_idx = np.floor(enu / widths[0]).astype(np.int64)
     in_range = (bin_idx >= 0) & (bin_idx < n_bins)
@@ -713,6 +718,7 @@ if __name__ == "__main__":
                 curr_df = do_lantern_postprocessing(curr_df)
                 curr_df = do_glee_postprocessing(curr_df)
                 curr_df = add_afro_1mu1p_sel(curr_df)
+                curr_df = add_pelee_nue_selections(curr_df)
 
                 curr_df = remove_vector_variables(curr_df)
 
