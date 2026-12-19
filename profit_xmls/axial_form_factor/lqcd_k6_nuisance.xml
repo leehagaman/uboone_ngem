@@ -116,8 +116,10 @@
          Floated nuisance knobs (type="spline"): RPA_CCQE, XSecShape_CCMEC, MFP_N, DecayAngMEC, FrCEx_N, the five
          knobs whose 1 sigma mis-modelling biases F_A by more than 0.2 delta_F in the injection study
          (19_modeling_knob_screen.ipynb, Section 8, 2026-10-03); every other modeling knob is a covariance term.
-         The two-point model switches are restricted to [0, 1] (0 = tune, 1 = alternative model), like
-         AxFFCCQEshape; NormCCMEC (bias 0.02 delta_F) went back into the covariance. -->
+         The two-point model switches (0 = tune, 1 = alternative model) float on [-3, 3] with a straight-line
+         response (mirror="false"; PROfit mirrors two-point knobs by default): a [0, 1] bound with the CV on it
+         pulled the posterior medians (closure study, 2026-12-08). NormCCMEC (bias 0.02 delta_F) went back
+         into the covariance. -->
 
 	<!-- <systematic type="spline" binning="var0" plotname="MACCQE" tag="QE" force_0_cv="true" include_only_weights="1,2">MaCCQE_UBGenie</systematic>
 	<systematic type="spline_to_covariance" binning="var0" plotname="AxFFCCQEshape" knobvals="1, 0" tag="QE" force_0_cv="true" include_only_weights="1,2">AxFFCCQEshape_UBGenie</systematic> -->
@@ -129,16 +131,19 @@
 	<!-- generated as GENIE minmax with min=0, max=1, tuned CV=0 (BBBA05 FF): universe 0 = max = variation, universe 1 = min = CV, hence knobvals "1, 0" -->
 	<systematic type="spline_to_covariance" binning="var0" plotname="VecFFCCQEshape" knobvals="1, 0" tag="QE" force_0_cv="true" include_only_weights="1,2">VecFFCCQEshape_UBGenie</systematic>
 	<!-- RPA_CCQE_UBGenie: the stored 7-point vector equals the tuned CV at index +0.6225, not at index 0
-	     (notebook 20_rpa_knob_grid_offset); these knobvals put the tune at knob 0 and keep one grid step = 1 sigma. -->
-	<systematic type="spline" binning="var0" plotname="RPA_CCQE" knobvals="-3.6225, -2.6225, -1.6225, -0.6225, 0.3775, 1.3775, 2.3775" tag="QE" force_0_cv="true" include_only_weights="1,2">RPA_CCQE_UBGenie</systematic>
+	     (notebook 20_rpa_knob_grid_offset); these knobvals put the tune at knob 0 and keep one grid step = 1 sigma.
+	     restrict="-3, 3" (2026-12-12): the fit range is the usual +-3 sigma instead of the knot range, so the knob
+	     is no longer cut at +2.3775 (the NuWro fits sit at +1.6 to +2.3); above the last knot PROfit continues
+	     the cubic of the last segment (extrapolation over 0.62 sigma, no stored variation there). -->
+	<systematic type="spline" binning="var0" plotname="RPA_CCQE" knobvals="-3.6225, -2.6225, -1.6225, -0.6225, 0.3775, 1.3775, 2.3775" tag="QE" force_0_cv="true" include_only_weights="1,2" restrict="-3, 3">RPA_CCQE_UBGenie</systematic>
 	<systematic type="spline_to_covariance" binning="var0" plotname="CoulombCCQE" tag="QE" force_0_cv="true" include_only_weights="1,2">CoulombCCQE_UBGenie</systematic>
 
 	<systematic type="spline_to_covariance" binning="var0" plotname="NormCCMEC" knobvals="-2, -1, 0, 1, 2, 3" tag="MEC" force_0_cv="true" include_only_weights="1,2">NormCCMEC_UBGenie</systematic>
 	<systematic type="spline_to_covariance" binning="var0" plotname="NormNCMEC" knobvals="-1, 0, 1, 2, 3" tag="MEC" force_0_cv="true" include_only_weights="1,2">NormNCMEC_UBGenie</systematic>
 	<!-- generated as GENIE minmax with min=0, max=1, tuned CV=1 (GENIE empirical MEC shape): universe 0 = max = CV, universe 1 = min = Nieves variation, so knobvals "0, 1" is already correct -->
-	<systematic type="spline" binning="var0" plotname="XSecShape_CCMEC" knobvals="0, 1" tag="MEC" force_0_cv="true" include_only_weights="1,2" restrict="0, 1">XSecShape_CCMEC_UBGenie</systematic>
+	<systematic type="spline" binning="var0" plotname="XSecShape_CCMEC" knobvals="0, 1" tag="MEC" force_0_cv="true" include_only_weights="1,2" restrict="-3, 3" mirror="false">XSecShape_CCMEC_UBGenie</systematic>
 	<!-- generated as GENIE minmax with min=0, max=1, tuned CV=0 (isotropic): universe 0 = max = variation, universe 1 = min = CV, hence knobvals "1, 0" -->
-	<systematic type="spline" binning="var0" plotname="DecayAngMEC" knobvals="1, 0" tag="MEC" force_0_cv="true" include_only_weights="1,2" restrict="0, 1">DecayAngMEC_UBGenie</systematic>
+	<systematic type="spline" binning="var0" plotname="DecayAngMEC" knobvals="1, 0" tag="MEC" force_0_cv="true" include_only_weights="1,2" restrict="-3, 3" mirror="false">DecayAngMEC_UBGenie</systematic>
 	<systematic type="spline_to_covariance" binning="var0" plotname="FracPN_CCMEC" tag="MEC" force_0_cv="true" include_only_weights="1,2">FracPN_CCMEC_UBGenie</systematic>
 	<systematic type="spline_to_covariance" binning="var0" plotname="FracDelta_CCMEC" tag="MEC" force_0_cv="true" include_only_weights="1,2">FracDelta_CCMEC_UBGenie</systematic>
 

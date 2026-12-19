@@ -34,9 +34,32 @@ ext_num_triggers = {
     "3":  143426455,
     "4a": 25415200,
     "4b": 84966908,
-    "4c": 53405830,
-    "4d": 76274342,
-    "5":  109124930,
+    "4c": 52102363,
+    "4d": 73918592,
+    "5":  105586073,
+}
+
+# Full beam-on data POT and trigger counts, by detailed_run_period, for
+# "retuple, wc processed" / "wc processed" trim_checkout_*_v2.root full data files
+full_data_POT = {
+    "1":  1.414e20 + 1.176e20,  # regular + open trigger
+    "2":  2.571e20,
+    "3":  2.522e20,
+    "4a": 4.260e19,
+    "4b": 1.311e20,
+    "4c": 8.898e19,
+    "4d": 4.874e19,
+    "5":  1.411e20,
+}
+full_data_num_triggers = {
+    "1":  31463613 + 27689199,  # regular + open trigger
+    "2":  60859702,
+    "3":  60580567,
+    "4a": 9379988,
+    "4b": 31123617,
+    "4c": 20172488,
+    "4d": 11077476,
+    "5":  33739188,
 }
 
 # Which beam-on data period's POT/trigger ratio to use to convert each EXT
@@ -54,23 +77,18 @@ ext_pot_normalizing_period = {
     "5": "4b",
 }
 
-# Expected full runs-1-5 dataset POT per run period, used for the "full
-# prediction" weighting config (overlays normalized to the projected final data
-# POT in each period rather than to the small open-data subset).  Keys are
-# normalizing_run_periods of the full_pred config: "1", "2", "3", "4a", "4nota"
-# (runs 4b/4c/4d/4bcd combined), "5".
-# from DocDB 41725
-# will change when we have full data files
-expected_full_dataset_data_POT_by_detailed_period = {
-    "1":  1.67e20+5.89e19+8.93e19, # run 1, run 1A open trigger, run 1B open trigger
-    "2":  2.61e20,
-    "3":  2.57e20,
-    "4a": 4.50e19,
-    "4b": 1.36e20,
-    "4c": 8.95e19,
-    "4d": 4.93e19,
-    "5":  1.48e20,
-}
+# With full data, every EXT period is normalized by its own beam-on POT/trigger ratio.
+ext_pot_normalizing_period_full_data = {k: k for k in ext_num_triggers}
+
+# Full runs 1-5 dataset POT per run period, used for the "full prediction"
+# weighting config (overlays normalized to the full data POT in each period rather
+# than to the small open-data subset).
+# Keys of expected_full_dataset_data_POT are the normalizing_run_periods of the full_pred
+# config: "1", "2", "3", "4a", "4nota" (runs 4b/4c/4d/4bcd combined), "5".
+# These are now the actual full-data POTs above (they used to be the DocDB 41725
+# projections).  Run 1 includes the open trigger stream.
+# The name is kept because other modules import it.
+expected_full_dataset_data_POT_by_detailed_period = full_data_POT
 _full = expected_full_dataset_data_POT_by_detailed_period
 expected_full_dataset_data_POT = {
     "1": _full["1"], "2": _full["2"], "3": _full["3"], "4a": _full["4a"],
